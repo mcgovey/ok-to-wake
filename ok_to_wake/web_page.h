@@ -18,7 +18,7 @@ button.alt{background:#333}.dot{display:inline-block;width:12px;height:12px;bord
 .note{color:#888;font-size:13px}
 </style></head><body>
 <h1>Ok to wake</h1>
-<p class="sub">Now <b>%NOW%</b> &middot; %STATE%</p>
+<p class="sub">Now <b>%NOW%</b> &middot; %STATE% &middot; %BATT%</p>
 
 <form method="post" action="/save" onsubmit="document.getElementById('ep').value=Math.floor(Date.now()/1000)">
 <fieldset><legend>Wake times</legend>

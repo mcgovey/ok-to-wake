@@ -41,3 +41,12 @@
 // moving a little every DRIFT_STEP_MS.
 #define DRIFT_PX               16
 #define DRIFT_STEP_MS          (90UL * 1000UL)
+
+// Battery / power management
+#define LOW_BATTERY_PCT        20              // show low-battery badge below this %
+#define WIFI_WINDOW_MS         (5UL * 60000UL) // on-demand Wi-Fi config window on battery
+#define NTP_SYNC_INTERVAL_SEC  (24UL * 3600UL) // daily brief Wi-Fi NTP sync on battery
+#define NTP_SYNC_TIMEOUT_MS    20000           // max time to wait for daily NTP sync
+#define BATTERY_POLL_MS        30000           // refresh AXP2101 battery reading every 30 s
+#define LIGHT_SLEEP_SLICE_MS   1000            // sleep slice while on battery & idle (wakes earlier on touch)
+#define DAY_SLEEP_MAX_SEC      300             // max daytime sleep slice before re-checking schedule/RTC

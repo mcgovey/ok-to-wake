@@ -23,6 +23,8 @@
 #include <sys/time.h>
 #include <math.h>
 #include "esp_sntp.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 #include "Arduino_GFX_Library.h"
 #include "Arduino_DriveBus_Library.h"
@@ -32,6 +34,7 @@
 #include "config.h"
 #include "web_page.h"
 #include "types.h"
+#include "pmu.h"
 
 // 0 = detect automatically from the touch chip, 1 = original board, 2 = V2 board
 #ifndef BOARD_VERSION
@@ -111,10 +114,19 @@ void touchISR(void) { touchIrq = true; }
 
 SensorPCF85063 rtc;
 SensorQMI8658 imu;
-bool rtcOk = false, imuOk = false, touchOk = false;
+AXP2101Reader pmu;
+PowerStatus pwr;
+bool rtcOk = false, imuOk = false, touchOk = false, pmuOk = false;
+uint32_t lastPwrPoll = 0;
 
 WebServer server(80);
 DNSServer dns;
+bool serverStarted = false;
+bool wifiActive = false;
+uint32_t wifiWindowUntil = 0;   // on-demand Wi-Fi window while on battery
+time_t lastNtpSyncEpoch = 0;
+bool ntpSyncInProgress = false;
+uint32_t ntpSyncStartMs = 0;
 
 // ---- Small helpers -----------------------------------------------------------
 static bool i2cPing(uint8_t addr) {
@@ -379,12 +391,33 @@ uint32_t motionCooldownUntil = 0;
 // tap targets on the clock screen during the day (nap buttons)
 Btn napBtns[3];
 // tap targets on the edit screen
-Btn editBtns[5];   // wd-, wd+, we-, we+, done
+Btn editBtns[6];   // wd-, wd+, we-, we+, done, wifi
 
 uint8_t targetBri = 0, curBri = 0;
 bool panelOn = true;
 Scene lastScene = SC_SETUP;
 bool apOn = false;
+
+static bool isLowBattery() {
+  return pwr.pmuOk && pwr.batteryPresent && !pwr.usbPlugged &&
+         pwr.batteryPct >= 0 && pwr.batteryPct <= LOW_BATTERY_PCT;
+}
+
+String batterySummary() {
+  if (!pwr.pmuOk) return "USB power";
+  if (!pwr.batteryPresent) return pwr.usbPlugged ? "USB (no battery)" : "no battery";
+  String s = String(pwr.batteryPct) + "%";
+  if (pwr.charging) s += " charging";
+  else if (pwr.usbPlugged) s += " USB";
+  return s;
+}
+
+void drawLowBatteryIcon(int x, int y, uint16_t col) {
+  cv->drawRoundRect(x, y, 30, 16, 3, col);
+  cv->fillRect(x + 30, y + 4, 3, 8, col);
+  int fillW = pwr.batteryPct > 0 ? max(2, (pwr.batteryPct * 24) / 100) : 2;
+  cv->fillRect(x + 3, y + 3, min(24, fillW), 10, col);
+}
 
 void renderScene(Scene sc, float ring) {
   int cx = LCD_W / 2 + dx, cy = LCD_H / 2 + dy;
@@ -410,6 +443,9 @@ void renderScene(Scene sc, float ring) {
     }
     default: targetBri = 0; break;
   }
+  if (sc != SC_DARK && isLowBattery()) {
+    drawLowBatteryIcon(LCD_W - 48 + dx / 2, 16 + dy / 2, rgb(255, 60, 0));
+  }
 }
 
 void renderClock(Scene sc) {
@@ -423,6 +459,12 @@ void renderClock(Scene sc) {
   if (night)              { c = rgb(MOON[0], MOON[1], MOON[2]); c2 = rgbScaled(MOON[0], MOON[1], MOON[2], 0.6f); targetBri = nightBri() + 1; }
   else if (sc == SC_WAKE) { c = rgb(GO[0], GO[1], GO[2]);       c2 = rgbScaled(GO[0], GO[1], GO[2], 0.6f);       targetBri = wakeBri(); }
   else                    { c = rgb(230, 230, 230);             c2 = rgb(140, 140, 140);                         targetBri = 80; }
+
+  // Battery / power badge at the top of the clock screen
+  if (pwr.pmuOk) {
+    uint16_t bc = isLowBattery() ? rgb(255, 60, 0) : c2;
+    textCentered(batterySummary(), cx, 18 + dy / 2, 2, bc);
+  }
 
   drawClock(cx, cy - 60, mins, c);
 
@@ -454,11 +496,11 @@ void renderClock(Scene sc) {
 void renderEdit(Scene sc) {
   cv->fillScreen(RGB565_BLACK);
   uint16_t c = rgb(220, 220, 220), c2 = rgb(130, 130, 130);
-  textCentered("Wake time", LCD_W / 2, 30, 3, c);
+  textCentered("Wake time", LCD_W / 2, 24, 3, c);
   const char *rows[2] = {"Mon - Fri", "Sat - Sun"};
   int vals[2] = {S.wakeWd, S.wakeWe};
   for (int r = 0; r < 2; r++) {
-    int y = 100 + r * 130;
+    int y = 84 + r * 124;
     cv->setTextSize(2); cv->setTextColor(c2); cv->setCursor(20, y); cv->print(rows[r]);
     cv->setTextSize(4); cv->setTextColor(c);  cv->setCursor(20, y + 34); cv->print(hhmm(vals[r]));
     Btn &mi = editBtns[r * 2], &pl = editBtns[r * 2 + 1];
@@ -469,8 +511,13 @@ void renderEdit(Scene sc) {
     textCentered("-", mi.x + mi.w / 2, mi.y + 22, 4, c);
     textCentered("+", pl.x + pl.w / 2, pl.y + 22, 4, c);
   }
+  Btn &w = editBtns[5];
+  w = {20, 356, 156, 62, 0};
+  cv->drawRoundRect(w.x, w.y, w.w, w.h, 14, wifiActive ? rgb(0, 200, 90) : c2);
+  textCentered(wifiActive ? "Wi-Fi ON" : "Wi-Fi 5m", w.x + w.w / 2, w.y + 22, 2, c);
+
   Btn &d = editBtns[4];
-  d = {84, 370, 200, 60, 0};
+  d = {192, 356, 156, 62, 0};
   cv->drawRoundRect(d.x, d.y, d.w, d.h, 14, c2);
   textCentered("Done", d.x + d.w / 2, d.y + 20, 3, c);
   targetBri = (sc == SC_NIGHT || sc == SC_ALMOST) ? 30 : 90;
@@ -535,10 +582,17 @@ void startNap(int minutes) {
 void onTap(int x, int y) {
   if (ui == UI_EDIT) {
     uiUntil = millis() + 20000;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
       if (!hit(editBtns[i], x, y)) continue;
       if (i == 4) { saveSettings(); ui = UI_SCENE; }
-      else {
+      else if (i == 5) {
+        // Toggle 5-minute on-demand Wi-Fi config window on battery
+        if (wifiWindowUntil && (int32_t)(wifiWindowUntil - millis()) > 0) {
+          wifiWindowUntil = 0;
+        } else {
+          wifiWindowUntil = millis() + WIFI_WINDOW_MS;
+        }
+      } else {
         int &v = (i < 2) ? S.wakeWd : S.wakeWe;
         v = ((v + editBtns[i].value) % 1440 + 1440) % 1440;
       }
@@ -627,9 +681,21 @@ void pollMotion() {
   showClock();
 }
 
-// ---- Wi-Fi, web page -------------------------------------------------------------
+// ---- Wi-Fi, web page, power management -------------------------------------------
 uint32_t wifiStartMs = 0;
 bool mdnsOn = false, sntpStarted = false;
+uint32_t connectedSince = 0, downSince = 0;
+
+void ensureWebServer() {
+  if (serverStarted) return;
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/action", HTTP_POST, handleAction);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
+  server.begin();
+  serverStarted = true;
+}
 
 void startAP() {
   if (apOn) return;
@@ -637,6 +703,8 @@ void startAP() {
   WiFi.softAP(SETUP_AP_NAME, SETUP_AP_PASS);
   dns.start(53, "*", WiFi.softAPIP());
   apOn = true;
+  wifiActive = true;
+  ensureWebServer();
   needRedraw = true;
   Serial.printf("Setup hotspot on: %s\n", SETUP_AP_NAME);
 }
@@ -645,7 +713,7 @@ void stopAP() {
   if (!apOn) return;
   dns.stop();
   WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
+  if (wifiActive && S.ssid.length()) WiFi.mode(WIFI_STA);
   apOn = false;
   needRedraw = true;
 }
@@ -653,10 +721,29 @@ void stopAP() {
 void startSTA() {
   if (S.ssid.length() == 0) { startAP(); return; }
   WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);
   WiFi.setHostname(MDNS_NAME);
   WiFi.setAutoReconnect(true);
   WiFi.begin(S.ssid.c_str(), S.pass.c_str());
   wifiStartMs = millis();
+  wifiActive = true;
+  ensureWebServer();
+}
+
+void stopWiFi() {
+  if (!wifiActive && !apOn) return;
+  if (apOn) {
+    dns.stop();
+    WiFi.softAPdisconnect(true);
+    apOn = false;
+  }
+  if (mdnsOn) { MDNS.end(); mdnsOn = false; }
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  wifiActive = false;
+  connectedSince = 0;
+  downSince = 0;
+  Serial.println("Wi-Fi off (battery saver)");
 }
 
 void startTimeSync() {
@@ -666,8 +753,64 @@ void startTimeSync() {
   sntpStarted = true;
 }
 
-uint32_t connectedSince = 0, downSince = 0;
+static bool wifiDesired() {
+  // Always keep Wi-Fi on when:
+  //  - no Wi-Fi credentials saved yet (first-time setup),
+  //  - clock isn't valid yet (need NTP or phone time),
+  //  - plugged into USB-C power (Option A),
+  //  - user opened the 5-minute Wi-Fi config window from the long-press menu,
+  //  - brief daily NTP sync is running.
+  if (S.ssid.length() == 0 || !timeValid()) return true;
+  if (!pwr.pmuOk || pwr.usbPlugged) return true;
+  if (wifiWindowUntil && (int32_t)(wifiWindowUntil - millis()) > 0) return true;
+  if (ntpSyncInProgress) return true;
+  return false;
+}
+
+void pollPower(bool force = false) {
+  if (!pmuOk) return;
+  uint32_t now = millis();
+  if (!force && now - lastPwrPoll < BATTERY_POLL_MS) return;
+  lastPwrPoll = now;
+  PowerStatus next = pmu.read();
+  bool changed = (next.usbPlugged != pwr.usbPlugged) ||
+                 (next.charging != pwr.charging) ||
+                 (next.batteryPct != pwr.batteryPct);
+  pwr = next;
+  if (changed && (ui == UI_CLOCK || isLowBattery())) needRedraw = true;
+}
+
+void powerPolicyTick() {
+  uint32_t now = millis();
+  if (wifiWindowUntil && (int32_t)(wifiWindowUntil - now) <= 0) wifiWindowUntil = 0;
+
+  // On battery, trigger a brief daily NTP sync to keep the PCF85063 RTC accurate
+  if (pwr.pmuOk && !pwr.usbPlugged && S.ssid.length() > 0 && timeValid()) {
+    time_t epoch = time(nullptr);
+    if (!ntpSyncInProgress && (lastNtpSyncEpoch == 0 || (epoch - lastNtpSyncEpoch) >= (time_t)NTP_SYNC_INTERVAL_SEC)) {
+      ntpSyncInProgress = true;
+      ntpSyncStartMs = now;
+      Serial.println("Starting daily brief NTP sync");
+    }
+    if (ntpSyncInProgress && (now - ntpSyncStartMs > NTP_SYNC_TIMEOUT_MS)) {
+      ntpSyncInProgress = false;
+      lastNtpSyncEpoch = epoch;  // back off until tomorrow if Wi-Fi unavailable
+      Serial.println("NTP sync timed out; returning to battery saver");
+    }
+  } else {
+    ntpSyncInProgress = false;
+  }
+
+  bool want = wifiDesired();
+  if (want && !wifiActive) {
+    startSTA();
+  } else if (!want && wifiActive) {
+    stopWiFi();
+  }
+}
+
 void wifiTick() {
+  if (!wifiActive) return;
   bool up = WiFi.status() == WL_CONNECTED;
   if (up) {
     if (!connectedSince) {
@@ -683,11 +826,13 @@ void wifiTick() {
     if (!downSince) downSince = millis();
     // Wi-Fi gone for 3 minutes (or never came up): offer the setup hotspot so the
     // network can be fixed. The clock keeps running meanwhile (RTC + system clock).
-    if (!apOn && S.ssid.length() && millis() - downSince > 180000) startAP();
+    if (!apOn && S.ssid.length() && !ntpSyncInProgress && millis() - downSince > 180000) startAP();
   }
   if (ntpJustSynced) {
     ntpJustSynced = false;
     ntpEverSynced = true;
+    lastNtpSyncEpoch = time(nullptr);
+    ntpSyncInProgress = false;
     systemToRtc();
     needRedraw = true;
   }
@@ -713,6 +858,7 @@ void handleRoot() {
   String tz = S.tz;    tz.replace("&", "&amp;");  tz.replace("\"", "&quot;");  tz.replace("<", "&lt;");
   p.replace("%NOW%", now);
   p.replace("%STATE%", sceneName(sc));
+  p.replace("%BATT%", batterySummary());
   p.replace("%WAKEWD%", hhmm(S.wakeWd, false));
   p.replace("%WAKEWE%", hhmm(S.wakeWe, false));
   p.replace("%BED%", hhmm(S.bed, false));
@@ -781,20 +927,86 @@ void handleStatus() {
   Scene sc = currentScene(ring);
   String j = "{\"scene\":\"" + sceneName(sc) + "\",\"time_ok\":" + (timeValid() ? "true" : "false") +
              ",\"epoch\":" + String((long)time(nullptr)) + ",\"board\":" + String(boardVersion) +
-             ",\"ring\":" + String(ring, 3) + "}";
+             ",\"ring\":" + String(ring, 3) +
+             ",\"usb\":" + (pwr.usbPlugged ? "true" : "false") +
+             ",\"charging\":" + (pwr.charging ? "true" : "false") +
+             ",\"battery_pct\":" + String(pwr.batteryPct) +
+             ",\"battery_mv\":" + String(pwr.batteryMv) + "}";
   server.send(200, "application/json", j);
+}
+
+// Compute how long we can light-sleep while on battery and idle.
+// Wakes immediately on TP_INT (touch), or at the next minute / drift / scene change.
+static uint32_t nextIdleSleepMs(Scene sc) {
+  if (sc == SC_DARK) {
+    // Daytime, screen off: sleep up to DAY_SLEEP_MAX_SEC, or until bedtime if sooner.
+    time_t now = time(nullptr);
+    struct tm lt; localtime_r(&now, &lt);
+    int secOfDay = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec;
+    int bedSec = S.bed * 60;
+    int untilBed = (bedSec > secOfDay) ? (bedSec - secOfDay) : (86400 - secOfDay + bedSec);
+    int s = min<int>(DAY_SLEEP_MAX_SEC, max<int>(5, untilBed));
+    return (uint32_t)s * 1000UL;
+  }
+  // Night/almost/wake with screen on: wake in time for next minute or drift tick.
+  time_t now = time(nullptr);
+  uint32_t secToNextMin = (uint32_t)(60 - (now % 60));
+  if (secToNextMin == 0) secToNextMin = 60;
+  uint32_t ms = secToNextMin * 1000UL;
+  if (ms > 60000UL) ms = 60000UL;
+  return ms;
+}
+
+static void sleepWhileIdle(Scene sc) {
+  // Only light-sleep on battery when Wi-Fi is off, no UI/preview/fade/press is active.
+  if (wifiActive || apOn || pwr.usbPlugged || !pwr.pmuOk) return;
+  if (ui != UI_SCENE || pressing || previewUntil != 0 || curBri != targetBri || needRedraw) return;
+
+  uint32_t sleepMs = nextIdleSleepMs(sc);
+  if (sleepMs < 500) return;
+
+  // Power down IMU during sleep on battery to save ~0.5-1 mA; tap wakes the screen via TP_INT.
+  bool imuWasEnabled = imuOk;
+  if (imuWasEnabled) imu.disableAccelerometer();
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_timer_wakeup((uint64_t)sleepMs * 1000ULL);
+  if (touchOk) {
+    gpio_wakeup_enable((gpio_num_t)TP_INT, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+  }
+
+  esp_light_sleep_start();
+
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  if (imuWasEnabled) imu.enableAccelerometer();
+  if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+    touchIrq = true;
+    showClock();
+  }
+  // Refresh power state on wakeup (catches USB plug-in promptly)
+  pollPower(true);
 }
 
 // ---- Setup / loop ------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  setCpuFrequencyMhz(80);   // 80 MHz is plenty for 1-fps AMOLED + saves ~20 mA
   delay(200);
-  Serial.println("\nOk-to-wake starting");
+  Serial.println("\nOk-to-wake starting (80 MHz)");
   loadSettings();
   applyTimezone();
 
   Wire.begin(IIC_SDA, IIC_SCL);
   expanderResetPulse();
+
+  pmuOk = pmu.begin();
+  if (pmuOk) {
+    pwr = pmu.read();
+    Serial.printf("PMU ok: %s (%dmV)\n", batterySummary().c_str(), pwr.batteryMv);
+  } else {
+    Serial.println("PMU not found (assuming USB power)");
+  }
 
   // Which board? The touch chip's address tells the two versions apart.
   boardVersion = BOARD_VERSION;
@@ -844,21 +1056,19 @@ void setup() {
   }
   Serial.printf("IMU %s\n", imuOk ? "ok" : "not found");
 
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.on("/action", HTTP_POST, handleAction);
-  server.on("/status", HTTP_GET, handleStatus);
-  server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
-  server.begin();
-
-  startSTA();
+  powerPolicyTick();
 }
 
 void loop() {
   uint32_t now = millis();
-  server.handleClient();
-  if (apOn) dns.processNextRequest();
-  wifiTick();
+  pollPower();
+  powerPolicyTick();
+
+  if (wifiActive) {
+    server.handleClient();
+    if (apOn) dns.processNextRequest();
+    wifiTick();
+  }
   pollTouch();
   pollMotion();
 
@@ -887,6 +1097,6 @@ void loop() {
   }
   fadeStep();
 
-  // a nightly reboot-free resync: SNTP re-syncs on its own every hour by default
-  delay(2);
+  sleepWhileIdle(sc);
+  delay(wifiActive ? 2 : 10);
 }
