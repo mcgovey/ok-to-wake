@@ -6,7 +6,7 @@
 #include "okw_power.h"
 
 #ifndef FAULT_SLOTS
-#define FAULT_SLOTS (FAULT_MAX_EVENTS + 1)
+#define FAULT_SLOTS (TOUCH_FAULT_MAX_EVENTS + 1)
 #endif
 
 namespace okw {

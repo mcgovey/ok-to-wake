@@ -27,6 +27,9 @@ class PanelOps {
   virtual ~PanelOps() {}
   virtual void flush() = 0;                    // push the canvas to the screen
   virtual void setBrightness(uint8_t b) = 0;
+  // Not called by the Presenter: Waveshare's examples never put the panel to
+  // sleep, and the library's wake order (display-on before sleep-out) is
+  // unproven on this board. Dark = a black frame at brightness 0.
   virtual void setPower(bool on) = 0;
 };
 
@@ -37,7 +40,8 @@ class Presenter {
   Presenter(Canvas &cv, PanelOps &ops) : cv_(cv), ops_(ops) {}
   void tick(const Frame &f, uint32_t ms);
   uint8_t brightness() const { return cur_; }
-  bool powered() const { return powered_; }
+  bool powered() const { return !dark_; }   // false once the black frame is up at brightness 0
+  uint32_t panelCommands = 0;                // brightness writes + flushes, for the logs
   const Frame &shown() const { return shown_; }
   uint32_t redraws = 0;
 
@@ -45,7 +49,7 @@ class Presenter {
   Canvas &cv_;
   PanelOps &ops_;
   Frame shown_;
-  bool first_ = true, powered_ = true;
+  bool first_ = true, dark_ = false;
   uint8_t cur_ = 0, target_ = 0;
   uint32_t lastFade_ = 0;
 };

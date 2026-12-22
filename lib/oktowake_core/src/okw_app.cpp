@@ -34,7 +34,7 @@ bool App::allow(Source src, uint32_t ms) {
   int inWindow = 0;
   for (int k = 0; k < evtN_[i]; k++)
     if ((uint32_t)(ms - evt_[i][k]) <= FAULT_WINDOW_MS) inWindow++;
-  if (inWindow > FAULT_MAX_EVENTS) {
+  if (inWindow > (src == Source::Touch ? TOUCH_FAULT_MAX_EVENTS : FAULT_MAX_EVENTS)) {
     mute(src, ms);
     return false;
   }
@@ -44,7 +44,7 @@ bool App::allow(Source src, uint32_t ms) {
 void App::mute(Source src, uint32_t ms) {
   int i = (int)src;
   mutedFlag_[i] = true;
-  muteUntil_[i] = ms + FAULT_MUTE_MS;
+  muteUntil_[i] = ms + (src == Source::Touch ? TOUCH_FAULT_MUTE_MS : FAULT_MUTE_MS);
   mutedEvents++;
 }
 
@@ -195,9 +195,9 @@ Frame App::frame(uint32_t ms, time_t now) const {
         case Scene::Night:  f.brightness = nightBrightness(s_); break;
         case Scene::Almost: f.brightness = almostBrightness(s_); break;
         case Scene::Wake:   f.brightness = wakeBrightness(s_); break;
-        // Readable while you're setting it up; otherwise as dim as the night light,
-        // since without the time it can't tell whether she's asleep.
-        case Scene::Setup:  f.brightness = apOn_ ? 15 : nightBrightness(s_); break;
+        // Amber at 15: readable in daylight, low at night. (Dec 22: dropping it to the
+        // night level made it look like a dead black screen in the day.)
+        case Scene::Setup:  f.brightness = 15; break;
         default:            f.brightness = 0; break;
       }
       if (si.scene != Scene::Dark && lowBattery(power_)) setBattery();   // low-battery icon
