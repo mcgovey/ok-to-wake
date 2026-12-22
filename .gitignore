@@ -1,2 +1,4 @@
 .pio/
 .vscode/
+test/host/build/
+test/host/out/
