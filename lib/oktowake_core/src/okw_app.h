@@ -3,6 +3,7 @@
 #include "okw_settings.h"
 #include "okw_schedule.h"
 #include "okw_config.h"
+#include "okw_power.h"
 
 #ifndef FAULT_SLOTS
 #define FAULT_SLOTS (FAULT_MAX_EVENTS + 1)
@@ -23,6 +24,10 @@ struct Frame {
   bool napButtons = false;
   bool apOn = false;
   int16_t editWd = 0, editWe = 0;
+  bool editWifiOn = false;      // edit screen's Wi-Fi button state
+  int8_t batteryPct = -1;       // battery badge / low icon (only set where it's drawn)
+  uint8_t batteryFlags = 0;     // bit0 pmuOk, bit1 usb, bit2 present, bit3 charging
+  bool lowBattery = false;
 
   bool operator==(const Frame &o) const;
   bool operator!=(const Frame &o) const { return !(*this == o); }
@@ -39,6 +44,8 @@ class App {
 
   void setTimeValid(bool v) { timeValid_ = v; }
   void setApOn(bool v) { apOn_ = v; }
+  void setPower(const PowerState &p) { power_ = p; }
+  void setWifiOn(bool v) { wifiOn_ = v; }
 
   // Inputs
   void tap(int x, int y, uint32_t ms, time_t now);
@@ -56,6 +63,8 @@ class App {
   SceneInfo sceneInfo(time_t now) const;
 
   bool takeSettingsChanged() { bool c = settingsChanged_; settingsChanged_ = false; return c; }
+  bool takeWifiToggle() { bool t = wifiToggle_; wifiToggle_ = false; return t; }   // edit screen's Wi-Fi button
+  bool previewActive(uint32_t ms) const;
   Screen screen() const { return screen_; }
   const Nap &nap() const { return nap_; }
   bool muted(Source src, uint32_t ms) const;
@@ -70,7 +79,8 @@ class App {
 
   Settings &s_;
   mutable Nap nap_;
-  bool timeValid_ = false, apOn_ = false, settingsChanged_ = false;
+  bool timeValid_ = false, apOn_ = false, settingsChanged_ = false, wifiOn_ = true, wifiToggle_ = false;
+  PowerState power_;
   Screen screen_ = Screen::Scene;
   uint32_t clockShownAt_ = 0, uiUntil_ = 0, cooldownUntil_ = 0, previewUntil_ = 0;
   Scene previewScene_ = Scene::Dark;
@@ -92,6 +102,7 @@ class App {
 
 // Screen layout, shared by drawing and touch handling.
 void napButtonRects(const Frame &f, Rect out[3], int minutesOut[3]);
-void editButtonRects(Rect out[5]);   // wd-, wd+, we-, we+, done
+constexpr int kEditButtons = 6;
+void editButtonRects(Rect out[kEditButtons]);   // wd-, wd+, we-, we+, done, wifi
 
 }  // namespace okw

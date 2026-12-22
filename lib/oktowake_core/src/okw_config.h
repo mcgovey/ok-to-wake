@@ -69,3 +69,19 @@
 // Wi-Fi: offer the setup hotspot after this long without Wi-Fi; drop it this long after reconnecting
 #define AP_AFTER_DOWN_MS       180000UL
 #define AP_OFF_AFTER_UP_MS     120000UL
+
+// Battery / power (from Kev's battery-first changes, 2026-12-22)
+#define LOW_BATTERY_PCT        20              // low-battery icon below this %
+#define WIFI_WINDOW_MS         (5UL * 60000UL) // on-demand Wi-Fi window on battery (edit screen button)
+#define NTP_SYNC_INTERVAL_SEC  (24UL * 3600UL) // on battery: brief Wi-Fi time sync once a day
+#define NTP_SYNC_TIMEOUT_MS    20000UL         // give up on the daily sync after this long
+#define BATTERY_POLL_MS        30000UL         // read the battery chip this often
+#define CPU_MHZ                80              // plenty for this screen, saves power
+
+// Light sleep on battery. The motion sensor has to keep being read for the
+// pick-up clock to work, so the board sleeps in short slices instead of for
+// minutes at a time. A touch wakes it immediately.
+#define SLEEP_SLICE_MS         200UL
+#define GPIO_WAKE_FAULT_COUNT  20              // touch-pin wake-ups with no actual touch...
+#define GPIO_WAKE_FAULT_WINDOW_MS 60000UL      // ...within a minute means the pin is stuck:
+#define GPIO_WAKE_MUTE_MS      600000UL        // stop waking on it for 10 minutes

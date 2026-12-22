@@ -4,6 +4,10 @@
 //   yellow sun rise = almost time
 //   green sun       = ok to get up (stays on a while, then the screen goes dark)
 //
+// On battery the radio stays off (a short daily time sync, plus a 5-minute
+// window from the long-press screen) and the board light-sleeps in 200 ms
+// slices between loop passes; the rules for both live in okw_power.
+//
 // This file is only the hardware glue: sensors in, pixels out, Wi-Fi, web page.
 // Everything that decides what to show lives in lib/oktowake_core and is tested
 // on a computer (test/host). Pins and chips come from Waveshare's examples
@@ -20,6 +24,8 @@
 #include <time.h>
 #include <sys/time.h>
 #include "esp_sntp.h"
+#include "esp_sleep.h"
+#include "driver/gpio.h"
 
 #include "Arduino_GFX_Library.h"
 #include "Arduino_DriveBus_Library.h"
@@ -29,7 +35,9 @@
 #include "okw_config.h"
 #include "okw_app.h"
 #include "okw_input.h"
+#include "okw_power.h"
 #include "okw_render.h"
+#include "pmu.h"
 #include "web_page.h"
 
 // 0 = detect from the touch chip, 1 = original board, 2 = V2 board
@@ -142,11 +150,17 @@ okw::Presenter presenter(canvasAdapter, panelAdapter);
 okw::App app(S);
 okw::MotionDetector motion;
 okw::TouchTracker touchTracker;
-okw::NetPolicy netPolicy;
+okw::PowerPolicy policy;
+okw::WifiPlan plan;
+okw::TouchWakeGuard wakeGuard;
+AXP2101Reader pmuReader;
+okw::PowerState power;
 
 WebServer server(80);
 DNSServer dns;
 bool apOn = false;
+bool radioOn = false;        // Wi-Fi hardware running (station and/or hotspot)
+bool serverStarted = false;  // web server only starts once Wi-Fi is up (lwIP asserts otherwise)
 
 // ---- Small helpers ----------------------------------------------------------------
 static bool i2cPing(uint8_t addr) {
@@ -256,6 +270,31 @@ void logChanges(const okw::Frame &f) {
   }
 }
 
+// ---- Battery ------------------------------------------------------------------------------------
+uint32_t lastPowerPoll = 0;
+uint32_t sleepWakes = 0, gpioWakes = 0, uptimeAsleepMs = 0;
+
+void pollPower(uint32_t ms, bool force = false) {
+  if (!force && lastPowerPoll && ms - lastPowerPoll < BATTERY_POLL_MS) return;
+  lastPowerPoll = ms;
+  PowerStatus st = pmuReader.read();
+  okw::PowerState p;
+  p.pmuOk = st.pmuOk;
+  p.usb = st.usbPlugged;
+  p.batteryPresent = st.batteryPresent;
+  p.charging = st.charging;
+  p.pct = st.batteryPct;
+  p.mv = st.batteryMv;
+  bool changed = p.usb != power.usb || p.charging != power.charging || p.pct != power.pct;
+  power = p;
+  app.setPower(power);
+  if (changed) {
+    char b[40];
+    okw::batterySummary(power, b, sizeof b);
+    Serial.printf("[power] %s (%u mV)\n", b, power.mv);
+  }
+}
+
 // ---- Sensors -------------------------------------------------------------------------------
 uint32_t lastTouchPoll = 0, lastImu = 0;
 float ax = 0, ay = 0, az = 0;
@@ -302,6 +341,24 @@ void pollMotion(uint32_t ms) {
 
 // ---- Wi-Fi and web page ------------------------------------------------------------------------
 bool mdnsOn = false;
+void handleRoot();
+void handleSave();
+void handleAction();
+void handleStatus();
+void redirectHome();
+
+// Kev's fix: register routes and start the server only after WiFi.mode() is set.
+void ensureWebServer() {
+  if (serverStarted || WiFi.getMode() == WIFI_OFF) return;
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/action", HTTP_POST, handleAction);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
+  server.begin();
+  serverStarted = true;
+  Serial.println("[web] server started");
+}
 
 void setAP(bool on) {
   if (on == apOn) return;
@@ -318,6 +375,7 @@ void setAP(bool on) {
   }
   apOn = on;
   app.setApOn(on);
+  ensureWebServer();
 }
 
 void startSTA() {
@@ -326,10 +384,42 @@ void startSTA() {
   WiFi.setHostname(MDNS_NAME);
   WiFi.setAutoReconnect(true);
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  ensureWebServer();
 }
 
 bool wasConnected = false;
+
+void stopWiFi() {
+  if (apOn) {
+    dns.stop();
+    WiFi.softAPdisconnect(true);
+    apOn = false;
+    app.setApOn(false);
+  }
+  if (mdnsOn) { MDNS.end(); mdnsOn = false; }
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  radioOn = false;
+  wasConnected = false;
+  Serial.println("[wifi] off (battery saver)");
+}
+
+// Turns the radio and hotspot on or off as okw::PowerPolicy says.
+void applyPlan() {
+  if (plan.wifi && !radioOn) {
+    radioOn = true;
+    Serial.printf("[wifi] on%s\n", plan.syncing ? " for the daily time sync" : "");
+    if (plan.ap) setAP(true);
+    startSTA();
+  } else if (!plan.wifi && radioOn) {
+    stopWiFi();
+  }
+  if (radioOn) setAP(plan.ap);
+  app.setWifiOn(radioOn);
+}
+
 void wifiTick(uint32_t ms) {
+  if (!radioOn) return;
   bool up = WiFi.status() == WL_CONNECTED;
   if (up && !wasConnected) {
     Serial.printf("[wifi] connected: %s\n", WiFi.localIP().toString().c_str());
@@ -338,15 +428,18 @@ void wifiTick(uint32_t ms) {
       sntp_set_time_sync_notification_cb(onNtpSync);
       configTzTime(tzString.c_str(), "pool.ntp.org", "time.google.com", "time.nist.gov");
       sntpStarted = true;
+    } else {
+      esp_sntp_restart();   // Wi-Fi was off; ask for the time again now that it's back
     }
   }
   if (!up && wasConnected) Serial.println("[wifi] lost connection; clock keeps running");
   wasConnected = up;
-  setAP(netPolicy.wantAP(wifiSsid.length() > 0, up, ms));
   if (ntpJustSynced) {
     ntpJustSynced = false;
     ntpEverSynced = true;
+    policy.ntpSynced(time(nullptr));
     systemToRtc();
+    Serial.println("[time] synced from the internet");
   }
 }
 
@@ -387,6 +480,9 @@ void handleRoot() {
   p.replace("%WAKELVL%", String(S.wakeLvl));
   p.replace("%SSID%", htmlEscape(wifiSsid));
   p.replace("%TZ%", htmlEscape(tzString));
+  char batt[40];
+  okw::batterySummary(power, batt, sizeof batt);
+  p.replace("%BATT%", batt);
   p.replace("%WIFI%", WiFi.status() == WL_CONNECTED ? "connected (" + WiFi.localIP().toString() + ")" : String("not connected"));
   server.send(200, "text/html", p);
 }
@@ -424,7 +520,7 @@ void handleSave() {
     systemToRtc();
   }
   redirectHome();
-  if (wifiChanged) { WiFi.disconnect(); delay(100); startSTA(); }
+  if (wifiChanged && radioOn) { WiFi.disconnect(); delay(100); startSTA(); }
 }
 
 void handleAction() {
@@ -444,13 +540,15 @@ void handleStatus() {
   okw::SceneInfo si = app.sceneInfo(appNow());
   const okw::Frame &f = presenter.shown();
   uint32_t ms = millis();
-  char j[1000];
+  char j[1400];
   snprintf(j, sizeof j,
            "{\"board\":%d,\"touch_ok\":%s,\"rtc_ok\":%s,\"imu_ok\":%s,\"time_ok\":%s,\"epoch\":%ld,"
            "\"scene\":\"%s\",\"screen\":%d,\"brightness\":%u,\"panel_on\":%s,\"ring\":%.3f,\"demo\":%s,"
            "\"accel\":[%.3f,%.3f,%.3f],\"accel_jitter_g\":%.4f,\"tilt_deg\":%.1f,\"motion_armed\":%s,"
            "\"pickups\":%lu,\"taps\":%lu,\"long_presses\":%lu,\"clock_shows\":%lu,\"ignored_events\":%lu,"
-           "\"motion_muted\":%s,\"touch_muted\":%s,\"last_trigger\":\"%s\",\"wifi\":%s,\"hotspot\":%s,\"free_heap\":%lu}",
+           "\"motion_muted\":%s,\"touch_muted\":%s,\"last_trigger\":\"%s\",\"wifi\":%s,\"hotspot\":%s,\"radio_on\":%s,"
+           "\"usb\":%s,\"charging\":%s,\"battery_pct\":%d,\"battery_mv\":%u,\"pmu_ok\":%s,"
+           "\"sleep_wakes\":%lu,\"touch_wakes\":%lu,\"asleep_pct\":%.1f,\"touch_wake_muted\":%s,\"free_heap\":%lu}",
            boardVersion, touchOk ? "true" : "false", rtcOk ? "true" : "false", imuOk ? "true" : "false",
            realTimeValid() ? "true" : "false", (long)time(nullptr), okw::sceneName(si.scene), (int)f.screen,
            presenter.brightness(), presenter.powered() ? "true" : "false", si.ring, demoOn ? "true" : "false", ax, ay,
@@ -458,13 +556,18 @@ void handleStatus() {
            (unsigned long)tapCount, (unsigned long)longCount, (unsigned long)app.clockShows,
            (unsigned long)app.mutedEvents, app.muted(okw::Source::Motion, ms) ? "true" : "false",
            app.muted(okw::Source::Touch, ms) ? "true" : "false", app.lastReason,
-           WiFi.status() == WL_CONNECTED ? "true" : "false", apOn ? "true" : "false", (unsigned long)ESP.getFreeHeap());
+           WiFi.status() == WL_CONNECTED ? "true" : "false", apOn ? "true" : "false", radioOn ? "true" : "false",
+           power.usb ? "true" : "false", power.charging ? "true" : "false", power.pct, power.mv,
+           power.pmuOk ? "true" : "false", (unsigned long)sleepWakes, (unsigned long)gpioWakes,
+           ms ? 100.0 * uptimeAsleepMs / ms : 0.0, wakeGuard.muted(ms) ? "true" : "false",
+           (unsigned long)ESP.getFreeHeap());
   server.send(200, "application/json", j);
 }
 
 // ---- Setup / loop ----------------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  setCpuFrequencyMhz(CPU_MHZ);   // Kev's battery saver: plenty for a 1 fps screen
   delay(200);
   Serial.println("\n[boot] Ok-to-wake starting");
   loadSettings();
@@ -472,6 +575,10 @@ void setup() {
 
   Wire.begin(IIC_SDA, IIC_SCL);
   expanderResetPulse();
+
+  if (pmuReader.begin()) Serial.println("[boot] battery chip ok");
+  else Serial.println("[boot] battery chip NOT FOUND; treating as USB power");
+  pollPower(millis(), true);
 
   boardVersion = BOARD_VERSION;
   if (boardVersion == 0) {
@@ -523,22 +630,68 @@ void setup() {
   }
   Serial.printf("[boot] IMU %s\n", imuOk ? "ok" : "NOT FOUND");
 
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.on("/action", HTTP_POST, handleAction);
-  server.on("/status", HTTP_GET, handleStatus);
-  server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
-  server.begin();
+  // Wi-Fi and the web server start from loop(), when the power policy says so.
+  WiFi.mode(WIFI_OFF);
+}
 
-  setAP(netPolicy.wantAP(wifiSsid.length() > 0, false, millis()));
-  startSTA();
+// ---- Light sleep on battery ---------------------------------------------------------------------
+// Short slices (200 ms) with the IMU left running, so picking the board up still
+// shows the clock within a fraction of a second. A touch ends a slice at once
+// through TP_INT; if that pin is stuck low, TouchWakeGuard stops using it.
+void maybeSleep(uint32_t ms) {
+  okw::SleepInputs si;
+  si.onBattery = okw::onBattery(power);
+  si.wifiOn = radioOn;
+  si.pressing = touchTracker.pressing();
+  si.moving = motion.moving();
+  si.presenterSettled = presenter.brightness() == presenter.shown().brightness;
+  si.screenIsScene = app.screen() == okw::Screen::Scene;
+  si.previewOrDemo = demoOn || app.previewActive(ms);
+  uint32_t slice = okw::planSleepMs(si);
+  if (!slice) { delay(2); return; }
+
+  Serial.flush();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_timer_wakeup((uint64_t)slice * 1000ULL);
+  bool touchWake = touchOk && wakeGuard.allowed(ms);
+  if (touchWake) {
+    gpio_wakeup_enable((gpio_num_t)TP_INT, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+  }
+  int64_t t0 = esp_timer_get_time();
+  esp_light_sleep_start();
+  uptimeAsleepMs += (uint32_t)((esp_timer_get_time() - t0) / 1000);
+  sleepWakes++;
+  if (touchWake) {
+    // Wake-up needs a level interrupt; awake, a held finger would fire it nonstop.
+    // Put the pin back to the falling-edge interrupt the touch driver set up.
+    gpio_wakeup_disable((gpio_num_t)TP_INT);
+    gpio_set_intr_type((gpio_num_t)TP_INT, GPIO_INTR_NEGEDGE);
+  }
+
+  // Read the sensors right away instead of waiting for the next poll interval.
+  lastTouchPoll = 0;
+  lastImu = 0;
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+    gpioWakes++;
+    uint32_t now = millis();
+    int fingers = touchOk ? (int)touchChip->IIC_Read_Device_Value(
+                                Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER)
+                          : 0;
+    wakeGuard.onWake(now, fingers > 0);
+    if (wakeGuard.muted(now)) Serial.println("[sleep] touch pin keeps waking the board with no touch; ignoring it for 10 min");
+  }
 }
 
 uint32_t lastHealthLog = 0;
 
 void loop() {
   uint32_t ms = millis();
-  server.handleClient();
+  pollPower(ms);
+  plan = policy.tick(ms, time(nullptr), power, wifiSsid.length() > 0, realTimeValid(),
+                     radioOn && WiFi.status() == WL_CONNECTED);
+  applyPlan();
+  if (serverStarted && radioOn) server.handleClient();
   if (apOn) dns.processNextRequest();
   wifiTick(ms);
 
@@ -553,6 +706,10 @@ void loop() {
   time_t now = appNow();
   app.update(ms, now);
   if (app.takeSettingsChanged()) saveSettings();
+  if (app.takeWifiToggle()) {
+    policy.toggleWifiWindow(ms);
+    Serial.printf("[wifi] 5-minute window %s from the screen\n", policy.wifiWindowOpen(ms) ? "opened" : "closed");
+  }
 
   okw::Frame f = app.frame(ms, now);
   logChanges(f);
@@ -561,9 +718,12 @@ void loop() {
   // once a minute: one line of sensor health on the serial monitor
   if (ms - lastHealthLog > 60000) {
     lastHealthLog = ms;
-    Serial.printf("[health] accel %.2f,%.2f,%.2f jitter %.4f g tilt %.1f armed %d | taps %lu pickups %lu clock %lu\n",
+    char b[40];
+    okw::batterySummary(power, b, sizeof b);
+    Serial.printf("[health] accel %.2f,%.2f,%.2f jitter %.4f g tilt %.1f armed %d | taps %lu pickups %lu clock %lu"
+                  " | %s, wifi %d, asleep %.0f%%\n",
                   ax, ay, az, jitter, motion.tilt(), motion.armed(), (unsigned long)tapCount,
-                  (unsigned long)pickupCount, (unsigned long)app.clockShows);
+                  (unsigned long)pickupCount, (unsigned long)app.clockShows, b, radioOn, 100.0 * uptimeAsleepMs / ms);
   }
-  delay(2);
+  maybeSleep(ms);
 }

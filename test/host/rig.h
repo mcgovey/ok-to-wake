@@ -8,6 +8,7 @@
 #include "okw_app.h"
 #include "okw_input.h"
 #include "okw_render.h"
+#include "okw_power.h"
 #include "soft_canvas.h"
 
 inline void useNewYorkTime() { setenv("TZ", DEFAULT_TZ, 1); tzset(); }
@@ -38,6 +39,16 @@ struct Rig {
   int clockShowsSeen = 0;
   uint32_t msOnClock = 0, msLitWhileDark = 0;
 
+  // Power: by default plugged in (USB). battery() switches to running on the LiPo.
+  okw::PowerState power;
+  okw::PowerPolicy policy;
+  okw::TouchWakeGuard wakeGuard;
+  okw::WifiPlan plan;
+  bool hasSsid = true, connected = true, intStuck = false;
+  uint32_t msAsleep = 0, gpioWakes = 0, timerWakes = 0;
+  void battery(int pct = 80) { power.pmuOk = true; power.usb = false; power.batteryPresent = true; power.charging = false; power.pct = pct; }
+  void usb() { power.pmuOk = true; power.usb = true; power.batteryPresent = true; power.charging = true; }
+
   explicit Rig(time_t start) : t0(start) { useNewYorkTime(); app.setTimeValid(true); }
   time_t now() const { return t0 + (time_t)((ms - 1000) / 1000); }
 
@@ -46,9 +57,31 @@ struct Rig {
     return {a.x + n(rng), a.y + n(rng), a.z + n(rng)};
   }
 
-  // one 50 ms tick of the device loop
+  // one pass of the device loop: either a 50 ms tick, or a light-sleep slice on battery
   void step(Accel a, int fingers = 0, int tx = 0, int ty = 0) {
-    ms += 50;
+    okw::SleepInputs si;
+    si.onBattery = okw::onBattery(power);
+    si.wifiOn = plan.wifi;
+    si.pressing = touch.pressing();
+    si.moving = motion.moving();
+    si.presenterSettled = pres.brightness() == pres.shown().brightness;
+    si.screenIsScene = app.screen() == okw::Screen::Scene;
+    si.previewOrDemo = app.previewActive(ms);
+    uint32_t slice = okw::planSleepMs(si);
+    if (slice) {
+      bool gpio = wakeGuard.allowed(ms) && (fingers > 0 || intStuck);
+      uint32_t slept = gpio ? 1 : slice;   // a touch (or a stuck pin) ends the sleep at once
+      ms += slept;
+      msAsleep += slept;
+      if (gpio) { gpioWakes++; wakeGuard.onWake(ms, fingers > 0); } else timerWakes++;
+      ms += 3;   // awake for one loop pass after each wake (touch + IMU reads over I2C)
+    } else {
+      ms += 50;
+    }
+    plan = policy.tick(ms, now(), power, hasSsid, true, connected);
+    app.setPower(power);
+    app.setWifiOn(plan.wifi);
+    app.setApOn(plan.ap);
     // touch is polled faster on the board; two polls per tick here
     for (int k = 0; k < 2; k++) {
       auto ev = touch.feed(fingers, tx, ty, ms - 25 + 25 * k);
@@ -58,6 +91,7 @@ struct Rig {
     Accel m = sample(a);
     if (motion.feed(m.x, m.y, m.z, ms)) app.pickedUp(ms);
     else if (motion.moving()) app.stillHandling(ms);
+    if (app.takeWifiToggle()) policy.toggleWifiWindow(ms);
     app.update(ms, now());
     pres.tick(app.frame(ms, now()), ms);
     if (app.screen() == okw::Screen::Clock) msOnClock += 50;

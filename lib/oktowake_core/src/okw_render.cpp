@@ -1,5 +1,6 @@
 #include "okw_render.h"
 #include "okw_config.h"
+#include "okw_power.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -110,13 +111,13 @@ void render(const Frame &f, Canvas &cv) {
 
   if (f.screen == Screen::Edit) {
     uint16_t c = rgb565(220, 220, 220), c2 = rgb565(130, 130, 130);
-    textCentered(cv, "Wake time", SCREEN_W / 2, 30, 3, c);
+    textCentered(cv, "Wake time", SCREEN_W / 2, 24, 3, c);
     const char *rows[2] = {"Mon - Fri", "Sat - Sun"};
     int vals[2] = {f.editWd, f.editWe};
-    Rect r[5];
+    Rect r[kEditButtons];
     editButtonRects(r);
     for (int i = 0; i < 2; i++) {
-      int y = 100 + i * 130;
+      int y = 84 + i * 124;
       cv.drawText(20, y, 2, c2, rows[i]);
       formatHHMM(vals[i], true, t, sizeof t);
       cv.drawText(20, y + 34, 4, c, t);
@@ -128,6 +129,8 @@ void render(const Frame &f, Canvas &cv) {
     }
     cv.drawRoundRect(r[4].x, r[4].y, r[4].w, r[4].h, 14, c2);
     textCentered(cv, "Done", r[4].x + r[4].w / 2, r[4].y + 20, 3, c);
+    cv.drawRoundRect(r[5].x, r[5].y, r[5].w, r[5].h, 14, f.editWifiOn ? rgb565(0, 200, 90) : c2);
+    textCentered(cv, f.editWifiOn ? "Wi-Fi ON" : "Wi-Fi 5m", r[5].x + r[5].w / 2, r[5].y + 22, 2, c);
     return;
   }
 
@@ -136,6 +139,13 @@ void render(const Frame &f, Canvas &cv) {
     if (f.scene == Scene::Night || f.scene == Scene::Almost) { c = col(MOON); c2 = col(MOON, 0.6f); }
     else if (f.scene == Scene::Wake) { c = col(GO); c2 = col(GO, 0.6f); }
     else { c = rgb565(230, 230, 230); c2 = rgb565(140, 140, 140); }
+    if (f.batteryFlags & 1) {   // battery badge
+      PowerState p;
+      p.pmuOk = true; p.usb = f.batteryFlags & 2; p.batteryPresent = f.batteryFlags & 4;
+      p.charging = f.batteryFlags & 8; p.pct = f.batteryPct;
+      batterySummary(p, buf, sizeof buf);
+      textCentered(cv, buf, cx, 18 + f.dy / 2, 2, f.lowBattery ? rgb565(255, 60, 0) : c2);
+    }
     drawClock(cv, cx, cy - 60, f.clockMin < 0 ? 0 : f.clockMin, c);
     formatHHMM(f.greenMin, true, t, sizeof t);
     snprintf(buf, sizeof buf, "%s %s", f.napLine ? "nap ends" : "green at", t);
@@ -173,6 +183,16 @@ void render(const Frame &f, Canvas &cv) {
       break;
     }
     default: break;   // dark: nothing
+  }
+  if (f.lowBattery && f.scene != Scene::Dark) {   // low-battery icon, top right
+    const int x = SCREEN_W - 48 + f.dx / 2, y = 16 + f.dy / 2;
+    const uint16_t c = rgb565(255, 60, 0);
+    cv.drawRoundRect(x, y, 30, 16, 3, c);
+    cv.fillRect(x + 30, y + 4, 3, 8, c);
+    int w = f.batteryPct > 0 ? (f.batteryPct * 24) / 100 : 2;
+    if (w < 2) w = 2;
+    if (w > 24) w = 24;
+    cv.fillRect(x + 3, y + 3, w, 10, c);
   }
 }
 

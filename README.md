@@ -26,7 +26,7 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (1.8" 368x448 AMOLED, t
 All of the logic (schedule, nap, pick-up detection, touch gestures, timeouts, what's drawn, when the screen fades and turns off) lives in `lib/oktowake_core/`, which is plain C++ with no Arduino code. The board firmware (`ok_to_wake/ok_to_wake.ino`) is only glue: it reads the sensors, passes them in, and pushes the pixels out. The same core runs on your Mac in tests:
 
 ```bash
-make -C test/host test      # ~2 s: 31 tests, 500+ checks
+make -C test/host test      # a few seconds: 42 tests, ~600 checks
 make -C test/host frames    # renders every screen and a simulated night to test/host/out/
 ```
 
@@ -38,6 +38,7 @@ What the tests drive, in simulated time:
 - **Touch:** tap shows the clock for 8 s; glitchy single reads aren't taps; a flickering touch chip can't keep the clock on; a stuck reading gives one long press and nothing else; edit screen, + and -, Done, timeout; nap buttons; ending a nap.
 - **The panel:** a fake panel records what a person in the room would actually see. A full simulated day checks every minute that the daytime screen is dark and the night screen is lit.
 - **Wi-Fi:** hotspot only after 3 minutes without Wi-Fi; a night without Wi-Fi doesn't change the light.
+- **Battery:** Wi-Fi on when plugged in and off on battery; the daily time sync runs, times out and retries the next day; the 5-minute Wi-Fi window from the edit screen; no hotspot during a sync; a full night on battery spends ~99% of its time in light sleep and still changes scene on the minute; picking it up or tapping still works while it sleeps; a stuck touch-interrupt pin never shows the clock and gets ignored; unplugging and plugging in; the low-battery icon and battery text.
 
 `make frames` writes these, using the firmware's real drawing code:
 
@@ -46,6 +47,7 @@ What the tests drive, in simulated time:
 | `screens.png` | every screen |
 | `night-every-30min.png` | 6 PM to 9 AM as the panel shows it, with brightness |
 | `pickup-2am.png` / `pickup-1pm.png` | picking it up and putting it back, second by second |
+| `battery-screens.png` | low battery at night, battery text on the clock, the edit screen's Wi-Fi button |
 | `timeline.csv` | minute by minute: scene, brightness, panel power, ring, drift |
 
 ![a night](preview/night.png)
@@ -55,12 +57,24 @@ What the tests drive, in simulated time:
 
 The first version decided "picked up" by comparing against a resting position that only reset after 2 seconds of near-perfect stillness, and it kept the clock up for as long as it saw movement, with no limit. With the board standing upright and about 0.01 g of sensor jitter, it never reset, so it saw "movement" forever. The test `bug: old pick-up check...` runs that old code: untouched for 10 minutes, it spends 600 of 600 seconds on the clock. The new detector lets the resting position drift slowly and must see the board settle before it can fire again. The clock now has a hard 20-second cap, and an input that misbehaves gets muted for 10 minutes. The jitter level on your board isn't confirmed yet; `/status` and the serial log now show it.
 
+### Running on battery
+
+![battery screens](preview/battery-screens.png)
+
+When the board runs on its LiPo (USB unplugged, read from the AXP2101 battery chip):
+- **Wi-Fi is off.** It comes on for a short time sync once a day (20 s timeout, then it tries again the next day), and for 5 minutes when you press **Wi-Fi 5m** on the long-press screen. Plugged in, Wi-Fi stays on as before. It also stays on until Wi-Fi is set up and the clock has the time.
+- **The board light-sleeps in 200 ms slices** between loop passes, with the motion sensor still running, so picking it up shows the clock within a fraction of a second. A touch ends a slice at once through the touch chip's interrupt pin. If that pin stays low with no finger on the screen, the board stops using it for 10 minutes rather than waking nonstop.
+- **CPU at 80 MHz.**
+- **Low battery (20% or less):** a small red battery icon in the corner of the night and wake screens; the clock screen shows the percentage, or "charging"/"USB power".
+- `/status` adds `usb`, `charging`, `battery_pct`, `battery_mv`, `radio_on`, `sleep_wakes`, `touch_wakes`, `asleep_pct` and `touch_wake_muted`.
+
 ### What only the real board can show
 
 The tests prove the logic and the pixels. They can't prove:
 - that the panel's brightness and power commands do what the driver says (does level 1 show anything in a dark room, does "off" really go black),
 - the real touch chip and motion sensor readings on your board,
 - Wi-Fi, internet time and the RTC.
+- the battery chip's readings (percent, USB, charging), the actual current draw in light sleep, and whether the touch chip pulls its interrupt pin low on a touch while the board sleeps.
 
 For those there are two quick checks on the device:
 1. **Play a whole day in 2 minutes:** a button on the settings page runs 6 PM to 6 PM on the real screen. This checks colors, brightness and fades in 2 minutes instead of a night.

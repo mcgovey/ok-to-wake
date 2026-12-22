@@ -98,6 +98,29 @@ int main(int argc, char **argv) {
     okw::App a6(s);
     add(frameAt(a6, 0, 0), "no-time.png", "no time yet");
     sheet.save("screens.png");
+
+    // Battery screens
+    Sheet bsheet(4, 1);
+    int bi = 0;
+    auto addB = [&](const okw::Frame &f, const std::string &file, const std::string &cap) {
+      auto px = draw(f);
+      savePng(px, file);
+      bsheet.put(bi++, px, cap);
+    };
+    okw::PowerState low; low.pmuOk = true; low.batteryPresent = true; low.pct = 12;
+    okw::PowerState chg; chg.pmuOk = true; chg.batteryPresent = true; chg.usb = true; chg.charging = true; chg.pct = 64;
+    okw::App b1(s); b1.setTimeValid(true); b1.setPower(low);
+    addB(frameAt(b1, 0, nyc(2026, 12, 22, 23, 0)), "night-low-battery.png", "11 PM, battery 12%");
+    okw::App b2(s); b2.setTimeValid(true); b2.setPower(low);
+    b2.tap(10, 10, 1000, nyc(2026, 12, 22, 3, 0));
+    addB(frameAt(b2, 1000, nyc(2026, 12, 22, 3, 0)), "clock-low-battery.png", "3 AM picked up, 12%");
+    okw::App b3(s); b3.setTimeValid(true); b3.setPower(chg);
+    b3.tap(10, 10, 1000, nyc(2026, 12, 22, 13, 0));
+    addB(frameAt(b3, 1000, nyc(2026, 12, 22, 13, 0)), "clock-charging.png", "1 PM picked up, charging");
+    okw::App b4(s); b4.setTimeValid(true); b4.setPower(low); b4.setWifiOn(true);
+    b4.longPress(1000, nyc(2026, 12, 22, 20, 0));
+    addB(frameAt(b4, 1000, nyc(2026, 12, 22, 20, 0)), "edit-wifi-on.png", "edit, Wi-Fi window on");
+    bsheet.save("battery-screens.png");
   }
 
   // 2. A whole night, every 30 minutes, as the panel shows it

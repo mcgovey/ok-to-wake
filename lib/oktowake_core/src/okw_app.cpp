@@ -8,7 +8,8 @@ bool Frame::operator==(const Frame &o) const {
   return screen == o.screen && scene == o.scene && ringPermille == o.ringPermille && dx == o.dx &&
          dy == o.dy && brightness == o.brightness && clockMin == o.clockMin && greenMin == o.greenMin &&
          napLine == o.napLine && napButtons == o.napButtons && apOn == o.apOn && editWd == o.editWd &&
-         editWe == o.editWe;
+         editWe == o.editWe && editWifiOn == o.editWifiOn && batteryPct == o.batteryPct &&
+         batteryFlags == o.batteryFlags && lowBattery == o.lowBattery;
 }
 
 static bool before(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }   // wrap-safe a < b
@@ -59,11 +60,13 @@ void App::showClock(uint32_t ms, const char *why) {
 void App::tap(int x, int y, uint32_t ms, time_t now) {
   if (screen_ == Screen::Edit) {
     uiUntil_ = ms + EDIT_TIMEOUT_MS;
-    Rect r[5];
+    Rect r[kEditButtons];
     editButtonRects(r);
-    for (int i = 0; i < 5; i++) {
-      if (!r[i].contains(x, y)) continue;
-      if (i == 4) {
+    for (int i = 0; i < kEditButtons; i++) {
+      if (!r[i].contains(x, y, 4)) continue;
+      if (i == 5) {
+        wifiToggle_ = true;
+      } else if (i == 4) {
         screen_ = Screen::Scene;
         cooldownUntil_ = ms + MOTION_COOLDOWN_MS;
       } else {
@@ -151,6 +154,8 @@ void App::update(uint32_t ms, time_t now) {
   if (timeValid_) sceneAt(now, s_, nap_);   // lets a finished nap clear itself
 }
 
+bool App::previewActive(uint32_t ms) const { return previewOn_ && before(ms, previewUntil_); }
+
 SceneInfo App::sceneInfo(time_t now) const {
   SceneInfo si;
   if (!timeValid_) { si.scene = Scene::Setup; return si; }
@@ -176,6 +181,12 @@ Frame App::frame(uint32_t ms, time_t now) const {
   struct tm lt;
   localtime_r(&now, &lt);
   int nowMin = lt.tm_hour * 60 + lt.tm_min;
+  auto setBattery = [&]() {
+    f.batteryPct = (int8_t)power_.pct;
+    f.batteryFlags = (uint8_t)((power_.pmuOk ? 1 : 0) | (power_.usb ? 2 : 0) | (power_.batteryPresent ? 4 : 0) |
+                               (power_.charging ? 8 : 0));
+    f.lowBattery = lowBattery(power_);
+  };
 
   switch (f.screen) {
     case Screen::Scene:
@@ -187,6 +198,7 @@ Frame App::frame(uint32_t ms, time_t now) const {
         case Scene::Setup:  f.brightness = 15; break;
         default:            f.brightness = 0; break;
       }
+      if (si.scene != Scene::Dark && lowBattery(power_)) setBattery();   // low-battery icon
       break;
     case Screen::Clock: {
       f.clockMin = (int16_t)nowMin;
@@ -195,6 +207,7 @@ Frame App::frame(uint32_t ms, time_t now) const {
       f.greenMin = (int16_t)(g.tm_hour * 60 + g.tm_min);
       f.napLine = nap_.active() && now < nap_.end;
       f.napButtons = si.scene == Scene::Dark;
+      if (power_.pmuOk) setBattery();   // battery badge
       if (si.scene == Scene::Night || si.scene == Scene::Almost) f.brightness = (uint8_t)(nightBrightness(s_) + 1);
       else if (si.scene == Scene::Wake) f.brightness = wakeBrightness(s_);
       else f.brightness = 80;
@@ -203,6 +216,7 @@ Frame App::frame(uint32_t ms, time_t now) const {
     case Screen::Edit:
       f.editWd = (int16_t)s_.wakeWd;
       f.editWe = (int16_t)s_.wakeWe;
+      f.editWifiOn = wifiOn_;
       f.brightness = (si.scene == Scene::Night || si.scene == Scene::Almost) ? 30 : 90;
       break;
   }
@@ -220,13 +234,14 @@ void napButtonRects(const Frame &f, Rect out[3], int minutesOut[3]) {
   }
 }
 
-void editButtonRects(Rect out[5]) {
+void editButtonRects(Rect out[kEditButtons]) {
   for (int r = 0; r < 2; r++) {
-    int y = 100 + r * 130;
+    int y = 84 + r * 124;
     out[r * 2] = Rect{196, y + 10, 72, 72};
     out[r * 2 + 1] = Rect{282, y + 10, 72, 72};
   }
-  out[4] = Rect{84, 370, 200, 60};
+  out[4] = Rect{192, 356, 156, 62};   // Done
+  out[5] = Rect{20, 356, 156, 62};    // Wi-Fi 5 min (on battery)
 }
 
 }  // namespace okw

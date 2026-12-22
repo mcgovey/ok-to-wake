@@ -337,7 +337,7 @@ TEST("touch: long press edits wake times, + adds 15 minutes, Done saves") {
   r.idle(5000);
   r.press(100, 100, LONG_PRESS_MS + 200);
   CHECK(r.app.screen() == Screen::Edit);
-  okw::Rect b[5];
+  okw::Rect b[okw::kEditButtons];
   okw::editButtonRects(b);
   r.tapAt(b[1].x + 10, b[1].y + 10);   // weekday +
   CHECK_EQ(r.s.wakeWd, 7 * 60 + 15);
@@ -504,6 +504,181 @@ TEST("settings: time parsing and clamping") {
   char buf[16];
   okw::formatHHMM(0, true, buf, sizeof buf); CHECK(std::strcmp(buf, "12:00 AM") == 0);
   okw::formatHHMM(13 * 60 + 5, true, buf, sizeof buf); CHECK(std::strcmp(buf, "1:05 PM") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Battery and power (Kev's battery-first changes, now in the tested core)
+// ---------------------------------------------------------------------------
+TEST("power: Wi-Fi on when plugged in, off on battery once time is set") {
+  okw::PowerPolicy pol;
+  okw::PowerState usb; usb.pmuOk = true; usb.usb = true; usb.batteryPresent = true;
+  okw::PowerState bat; bat.pmuOk = true; bat.usb = false; bat.batteryPresent = true; bat.pct = 70;
+  okw::PowerState nochip;   // battery chip not found: treated as USB
+  time_t t = nyc(2026, 12, 22, 20, 0);
+  CHECK(pol.tick(0, t, usb, true, true, true).wifi);
+  CHECK(pol.tick(0, t, nochip, true, true, true).wifi);
+  CHECK(pol.tick(1000, t, bat, true, true, false).wifi);             // first time on battery: daily sync runs
+  okw::PowerPolicy p2;
+  p2.ntpSynced(t);
+  CHECK(!p2.tick(0, t + 60, bat, true, true, false).wifi);           // synced recently: radio off
+  CHECK(p2.tick(0, t + 60, bat, false, true, false).wifi);           // no Wi-Fi saved yet: on (setup)
+  CHECK(p2.tick(0, t + 60, bat, true, false, false).wifi);           // no valid time: on
+}
+
+TEST("power: daily time sync on battery runs once, gives up after 20 s, retries a day later") {
+  okw::PowerPolicy pol;
+  okw::PowerState bat; bat.pmuOk = true; bat.batteryPresent = true; bat.pct = 70;
+  time_t t = nyc(2026, 12, 22, 20, 0);
+  auto p = pol.tick(0, t, bat, true, true, false);
+  CHECK(p.wifi && p.syncing && !p.ap);
+  p = pol.tick(NTP_SYNC_TIMEOUT_MS + 1000, t + 21, bat, true, true, false);
+  CHECK(!p.wifi && !p.syncing);
+  p = pol.tick(3600000, t + 3600, bat, true, true, false);
+  CHECK(!p.wifi);
+  p = pol.tick(90000000, t + 86400 + 30, bat, true, true, false);
+  CHECK(p.wifi && p.syncing);
+  pol.ntpSynced(t + 86400 + 35);
+  p = pol.tick(90005000, t + 86400 + 36, bat, true, true, true);
+  CHECK(!p.wifi);
+}
+
+TEST("power: 5-minute Wi-Fi window from the edit screen") {
+  Rig r(nyc(2026, 12, 22, 20, 0));
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(2000);
+  CHECK(!r.plan.wifi);
+  r.press(100, 100, LONG_PRESS_MS + 200);
+  CHECK(r.app.screen() == Screen::Edit);
+  okw::Rect b[okw::kEditButtons];
+  okw::editButtonRects(b);
+  r.tapAt(b[5].x + 20, b[5].y + 20);
+  r.step(r.rest);
+  CHECK(r.plan.wifi);
+  CHECK(r.pres.shown().editWifiOn);
+  r.idle(WIFI_WINDOW_MS + 2000);
+  CHECK(!r.plan.wifi);
+}
+
+TEST("power: the hotspot never comes up during the daily sync") {
+  okw::PowerPolicy pol;
+  okw::PowerState bat; bat.pmuOk = true; bat.batteryPresent = true; bat.pct = 70;
+  time_t t = nyc(2026, 12, 22, 20, 0);
+  bool anyAp = false;
+  for (uint32_t ms = 0; ms < 25000; ms += 500) anyAp |= pol.tick(ms, t, bat, true, true, false).ap;
+  CHECK(!anyAp);
+}
+
+TEST("battery: sleeps most of the night and the light still changes on time") {
+  Rig r(nyc(2026, 12, 21, 18, 50));
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(2000);
+  // run to 7:01 AM, checking the shown scene each minute
+  int late = 0;
+  okw::Nap nap;
+  time_t end = nyc(2026, 12, 22, 7, 1);
+  while (r.now() < end) {
+    r.step(r.rest);
+    if (r.now() % 60 == 1 && r.pres.shown().scene != okw::sceneAt(r.now(), r.s, nap).scene) late++;
+  }
+  double asleep = 100.0 * r.msAsleep / (r.ms - 1000);
+  std::printf("    asleep %.0f%% of the night, %u timer wake-ups\n", asleep, r.timerWakes);
+  CHECK(asleep > 75);
+  CHECK_EQ(late, 0);
+  CHECK(r.pres.shown().scene == Scene::Wake);
+}
+
+TEST("battery: pick-up still shows the clock while the board sleeps") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.battery();
+  r.noise = 0.012f;
+  r.policy.ntpSynced(r.now());
+  r.idle(30000);
+  CHECK(r.msAsleep > 15000);
+  CHECK_EQ(r.app.clockShows, 0u);
+  r.pickUpAndLook(3000);
+  CHECK_EQ(r.app.clockShows, 1u);
+  r.idle(CLOCK_SHOW_MS + 4000);
+  CHECK(r.app.screen() == Screen::Scene);
+  r.idle(120000);
+  CHECK_EQ(r.app.clockShows, 1u);
+}
+
+TEST("battery: a tap wakes it and shows the clock, which then times out") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(10000);
+  r.tapAt(180, 100);
+  CHECK(r.app.screen() == Screen::Clock);
+  CHECK(r.gpioWakes >= 1);
+  r.idle(CLOCK_SHOW_MS + 2000);
+  CHECK(r.app.screen() == Screen::Scene);
+}
+
+TEST("battery: stuck touch pin doesn't show the clock and gets ignored") {
+  // The first battery version showed the clock on every touch-pin wake-up.
+  // With the pin stuck low, that would put the clock on forever.
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(2000);
+  r.intStuck = true;
+  r.idle(10 * 60 * 1000);
+  std::printf("    stuck pin for 10 min: %u touch wake-ups, clock shown %u times, asleep %.0f%%\n",
+              r.gpioWakes, r.app.clockShows, 100.0 * r.msAsleep / (r.ms - 1000));
+  CHECK_EQ(r.app.clockShows, 0u);
+  CHECK(r.wakeGuard.muted(r.ms));
+}
+
+TEST("battery: unplugging and plugging in switches Wi-Fi without touching the light") {
+  Rig r(nyc(2026, 12, 22, 21, 0));
+  r.usb();
+  r.idle(5000);
+  CHECK(r.plan.wifi);
+  CHECK_EQ(r.msAsleep, 0u);
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(5000);
+  CHECK(!r.plan.wifi);
+  CHECK(r.msAsleep > 0);
+  r.usb();
+  r.idle(2000);
+  CHECK(r.plan.wifi);
+  CHECK(r.pres.shown().scene == Scene::Night);
+  CHECK_EQ(r.app.clockShows, 0u);
+}
+
+TEST("battery: low-battery icon at night, badge on the clock, nothing in the day") {
+  okw::Settings s;
+  okw::App app(s);
+  app.setTimeValid(true);
+  okw::PowerState p; p.pmuOk = true; p.batteryPresent = true; p.pct = 12;
+  app.setPower(p);
+  okw::Frame night = app.frame(0, nyc(2026, 12, 22, 2, 0));
+  CHECK(night.lowBattery);
+  okw::Frame day = app.frame(0, nyc(2026, 12, 22, 13, 0));
+  CHECK(!day.lowBattery);
+  CHECK_EQ(day.brightness, 0);
+  p.usb = true; p.charging = true;
+  app.setPower(p);
+  CHECK(!app.frame(0, nyc(2026, 12, 22, 2, 0)).lowBattery);   // charging: no warning
+  char buf[32];
+  okw::batterySummary(p, buf, sizeof buf);
+  CHECK(std::strcmp(buf, "12% charging") == 0);
+}
+
+TEST("battery: no sleep while the clock, edit screen, a fade or a press is active") {
+  okw::SleepInputs in;
+  in.onBattery = true; in.wifiOn = false;
+  CHECK(okw::planSleepMs(in) == SLEEP_SLICE_MS);
+  okw::SleepInputs a = in; a.screenIsScene = false; CHECK_EQ(okw::planSleepMs(a), 0u);
+  okw::SleepInputs b = in; b.pressing = true; CHECK_EQ(okw::planSleepMs(b), 0u);
+  okw::SleepInputs c = in; c.presenterSettled = false; CHECK_EQ(okw::planSleepMs(c), 0u);
+  okw::SleepInputs d = in; d.wifiOn = true; CHECK_EQ(okw::planSleepMs(d), 0u);
+  okw::SleepInputs e = in; e.onBattery = false; CHECK_EQ(okw::planSleepMs(e), 0u);
+  okw::SleepInputs f = in; f.moving = true; CHECK_EQ(okw::planSleepMs(f), 0u);
 }
 
 int main(int argc, char **argv) {
