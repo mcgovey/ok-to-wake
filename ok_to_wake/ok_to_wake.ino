@@ -25,6 +25,7 @@
 #include <sys/time.h>
 #include "esp_sntp.h"
 #include "esp_sleep.h"
+#include "esp_task_wdt.h"
 #include "driver/gpio.h"
 
 #include "Arduino_GFX_Library.h"
@@ -153,6 +154,7 @@ okw::TouchTracker touchTracker;
 okw::PowerPolicy policy;
 okw::WifiPlan plan;
 okw::TouchWakeGuard wakeGuard;
+okw::ClockKeeper clockKeeper;
 AXP2101Reader pmuReader;
 okw::PowerState power;
 
@@ -229,16 +231,39 @@ volatile bool ntpJustSynced = false;
 bool ntpEverSynced = false, sntpStarted = false;
 void onNtpSync(struct timeval *) { ntpJustSynced = true; }
 
+// The RTC chip holds UTC and keeps time on a crystal.
+bool readRtc(time_t &t) {
+  if (!rtcOk || !rtc.isClockIntegrityGuaranteed()) return false;
+  RTC_DateTime dt = rtc.getDateTime();
+  if (dt.getYear() < 2025) return false;
+  t = (time_t)daysFromCivil(dt.getYear(), dt.getMonth(), dt.getDay()) * 86400 + dt.getHour() * 3600 +
+      dt.getMinute() * 60 + dt.getSecond();
+  return true;
+}
+
 void rtcToSystem() {
-  if (!rtcOk) return;
-  if (!rtc.isClockIntegrityGuaranteed()) { Serial.println("[time] RTC lost power; waiting for Wi-Fi time"); return; }
-  RTC_DateTime dt = rtc.getDateTime();   // the RTC holds UTC
-  if (dt.getYear() < 2025) return;
-  time_t t = (time_t)daysFromCivil(dt.getYear(), dt.getMonth(), dt.getDay()) * 86400 + dt.getHour() * 3600 +
-             dt.getMinute() * 60 + dt.getSecond();
+  time_t t;
+  if (!readRtc(t)) { if (rtcOk) Serial.println("[time] RTC lost power; waiting for Wi-Fi time"); return; }
   struct timeval tv = {t, 0};
   settimeofday(&tv, nullptr);
   Serial.printf("[time] from RTC: %ld\n", (long)t);
+}
+
+// Once a minute: pull the system clock back to the RTC if it has drifted
+// (light sleep keeps time on a rough internal oscillator).
+void keepClock(uint32_t ms) {
+  // Skip while a fresh internet time is waiting to be written to the RTC.
+  if (demoOn || ntpJustSynced || !realTimeValid() || !clockKeeper.due(ms)) return;
+  time_t rt = 0;
+  bool ok = readRtc(rt);
+  long adj = clockKeeper.check(ms, time(nullptr), rt, ok);
+  if (adj) {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_sec += adj;
+    settimeofday(&tv, nullptr);
+    Serial.printf("[time] internal clock was %ld s off the RTC; corrected\n", -adj);
+  }
 }
 
 void systemToRtc() {
@@ -540,7 +565,7 @@ void handleStatus() {
   okw::SceneInfo si = app.sceneInfo(appNow());
   const okw::Frame &f = presenter.shown();
   uint32_t ms = millis();
-  char j[1400];
+  char j[1600];
   snprintf(j, sizeof j,
            "{\"board\":%d,\"touch_ok\":%s,\"rtc_ok\":%s,\"imu_ok\":%s,\"time_ok\":%s,\"epoch\":%ld,"
            "\"scene\":\"%s\",\"screen\":%d,\"brightness\":%u,\"panel_on\":%s,\"ring\":%.3f,\"demo\":%s,"
@@ -548,7 +573,8 @@ void handleStatus() {
            "\"pickups\":%lu,\"taps\":%lu,\"long_presses\":%lu,\"clock_shows\":%lu,\"ignored_events\":%lu,"
            "\"motion_muted\":%s,\"touch_muted\":%s,\"last_trigger\":\"%s\",\"wifi\":%s,\"hotspot\":%s,\"radio_on\":%s,"
            "\"usb\":%s,\"charging\":%s,\"battery_pct\":%d,\"battery_mv\":%u,\"pmu_ok\":%s,"
-           "\"sleep_wakes\":%lu,\"touch_wakes\":%lu,\"asleep_pct\":%.1f,\"touch_wake_muted\":%s,\"free_heap\":%lu}",
+           "\"sleep_wakes\":%lu,\"touch_wakes\":%lu,\"asleep_pct\":%.1f,\"touch_wake_muted\":%s,"
+           "\"rtc_corrections\":%lu,\"rtc_drift_s\":%ld,\"reset_reason\":%d,\"free_heap\":%lu}",
            boardVersion, touchOk ? "true" : "false", rtcOk ? "true" : "false", imuOk ? "true" : "false",
            realTimeValid() ? "true" : "false", (long)time(nullptr), okw::sceneName(si.scene), (int)f.screen,
            presenter.brightness(), presenter.powered() ? "true" : "false", si.ring, demoOn ? "true" : "false", ax, ay,
@@ -560,6 +586,7 @@ void handleStatus() {
            power.usb ? "true" : "false", power.charging ? "true" : "false", power.pct, power.mv,
            power.pmuOk ? "true" : "false", (unsigned long)sleepWakes, (unsigned long)gpioWakes,
            ms ? 100.0 * uptimeAsleepMs / ms : 0.0, wakeGuard.muted(ms) ? "true" : "false",
+           (unsigned long)clockKeeper.corrections, clockKeeper.lastDriftS, (int)esp_reset_reason(),
            (unsigned long)ESP.getFreeHeap());
   server.send(200, "application/json", j);
 }
@@ -569,7 +596,7 @@ void setup() {
   Serial.begin(115200);
   setCpuFrequencyMhz(CPU_MHZ);   // Kev's battery saver: plenty for a 1 fps screen
   delay(200);
-  Serial.println("\n[boot] Ok-to-wake starting");
+  Serial.printf("\n[boot] Ok-to-wake starting (reset reason %d)\n", (int)esp_reset_reason());
   loadSettings();
   applyTimezone();
 
@@ -632,6 +659,16 @@ void setup() {
 
   // Wi-Fi and the web server start from loop(), when the power policy says so.
   WiFi.mode(WIFI_OFF);
+
+  // Watchdog: if loop() ever stops coming round for 30 s (a hung I2C bus, a
+  // stuck driver), reboot. The RTC brings the right scene straight back, so a
+  // freeze can't leave the moon up past wake time.
+  esp_task_wdt_config_t wdt = {};
+  wdt.timeout_ms = 30000;
+  wdt.idle_core_mask = 0;
+  wdt.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
+  enableLoopWDT();
 }
 
 // ---- Light sleep on battery ---------------------------------------------------------------------
@@ -650,7 +687,6 @@ void maybeSleep(uint32_t ms) {
   uint32_t slice = okw::planSleepMs(si);
   if (!slice) { delay(2); return; }
 
-  Serial.flush();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup((uint64_t)slice * 1000ULL);
   bool touchWake = touchOk && wakeGuard.allowed(ms);
@@ -699,6 +735,7 @@ void loop() {
     demoOn = false;
     Serial.println("[demo] done");
   }
+  keepClock(ms);
   app.setTimeValid(demoOn || realTimeValid());
 
   pollTouch(ms);

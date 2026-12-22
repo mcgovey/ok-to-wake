@@ -43,14 +43,22 @@ struct Rig {
   okw::PowerState power;
   okw::PowerPolicy policy;
   okw::TouchWakeGuard wakeGuard;
+  okw::ClockKeeper clockKeeper;
   okw::WifiPlan plan;
   bool hasSsid = true, connected = true, intStuck = false;
   uint32_t msAsleep = 0, gpioWakes = 0, timerWakes = 0;
+  // The ESP32's own clock keeps time from a rough internal oscillator while it
+  // light-sleeps; the board's RTC chip has a crystal. sleepClockError is how far
+  // off the internal clock runs during sleep (0.02 = 2% fast). The RTC is exact.
+  double sleepClockError = 0.0;
+  double sysErrMs = 0.0;   // how far the system clock is ahead of real time
+  bool rtcResync = true;   // firmware corrects the system clock from the RTC
   void battery(int pct = 80) { power.pmuOk = true; power.usb = false; power.batteryPresent = true; power.charging = false; power.pct = pct; }
   void usb() { power.pmuOk = true; power.usb = true; power.batteryPresent = true; power.charging = true; }
 
   explicit Rig(time_t start) : t0(start) { useNewYorkTime(); app.setTimeValid(true); }
-  time_t now() const { return t0 + (time_t)((ms - 1000) / 1000); }
+  time_t trueNow() const { return t0 + (time_t)((ms - 1000) / 1000); }
+  time_t now() const { return t0 + (time_t)floor(((double)(ms - 1000) + sysErrMs) / 1000.0); }
 
   Accel sample(Accel a) {
     std::normal_distribution<float> n(0, noise > 0 ? noise : 1e-9f);
@@ -73,11 +81,13 @@ struct Rig {
       uint32_t slept = gpio ? 1 : slice;   // a touch (or a stuck pin) ends the sleep at once
       ms += slept;
       msAsleep += slept;
+      sysErrMs += slept * sleepClockError;
       if (gpio) { gpioWakes++; wakeGuard.onWake(ms, fingers > 0); } else timerWakes++;
       ms += 3;   // awake for one loop pass after each wake (touch + IMU reads over I2C)
     } else {
       ms += 50;
     }
+    if (rtcResync && clockKeeper.due(ms)) sysErrMs += 1000.0 * clockKeeper.check(ms, now(), trueNow(), true);
     plan = policy.tick(ms, now(), power, hasSsid, true, connected);
     app.setPower(power);
     app.setWifiOn(plan.wifi);

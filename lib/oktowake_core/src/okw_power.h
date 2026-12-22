@@ -75,4 +75,17 @@ class TouchWakeGuard {
   bool mutedFlag_ = false;
 };
 
+// Keeps the system clock in line with the board's crystal RTC (see config).
+class ClockKeeper {
+ public:
+  bool due(uint32_t ms) const;
+  // Seconds to add to the system clock (0 = leave it). Call when due().
+  long check(uint32_t ms, time_t sys, time_t rtc, bool rtcOk);
+  uint32_t corrections = 0;
+  long lastDriftS = 0;   // system minus RTC at the last check
+ private:
+  bool checked_ = false;
+  uint32_t lastMs_ = 0;
+};
+
 }  // namespace okw

@@ -26,7 +26,7 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (1.8" 368x448 AMOLED, t
 All of the logic (schedule, nap, pick-up detection, touch gestures, timeouts, what's drawn, when the screen fades and turns off) lives in `lib/oktowake_core/`, which is plain C++ with no Arduino code. The board firmware (`ok_to_wake/ok_to_wake.ino`) is only glue: it reads the sensors, passes them in, and pushes the pixels out. The same core runs on your Mac in tests:
 
 ```bash
-make -C test/host test      # a few seconds: 42 tests, ~600 checks
+make -C test/host test      # a few seconds: 43 tests, ~600 checks
 make -C test/host frames    # renders every screen and a simulated night to test/host/out/
 ```
 
@@ -65,8 +65,13 @@ When the board runs on its LiPo (USB unplugged, read from the AXP2101 battery ch
 - **Wi-Fi is off.** It comes on for a short time sync once a day (20 s timeout, then it tries again the next day), and for 5 minutes when you press **Wi-Fi 5m** on the long-press screen. Plugged in, Wi-Fi stays on as before. It also stays on until Wi-Fi is set up and the clock has the time.
 - **The board light-sleeps in 200 ms slices** between loop passes, with the motion sensor still running, so picking it up shows the clock within a fraction of a second. A touch ends a slice at once through the touch chip's interrupt pin. If that pin stays low with no finger on the screen, the board stops using it for 10 minutes rather than waking nonstop.
 - **CPU at 80 MHz.**
+- **Clock kept on the RTC.** While it light-sleeps, the ESP32 keeps time on a rough internal oscillator. Once a minute the firmware compares it with the board's crystal RTC and corrects it if they're 2 s or more apart. A test runs a night with the internal clock 2% fast: without the correction green comes 14 minutes early; with it, within a second.
 - **Low battery (20% or less):** a small red battery icon in the corner of the night and wake screens; the clock screen shows the percentage, or "charging"/"USB power".
-- `/status` adds `usb`, `charging`, `battery_pct`, `battery_mv`, `radio_on`, `sleep_wakes`, `touch_wakes`, `asleep_pct` and `touch_wake_muted`.
+- `/status` adds `usb`, `charging`, `battery_pct`, `battery_mv`, `radio_on`, `sleep_wakes`, `touch_wakes`, `asleep_pct`, `touch_wake_muted`, `rtc_corrections` and `rtc_drift_s` (how far off the internal clock was at the last check), and `reset_reason` (8 or 6 would mean the watchdog rebooted it).
+
+### Watchdog
+
+If the main loop ever stops for 30 seconds (a hung sensor bus, a stuck driver), the board reboots. The time comes back from the RTC, so the right scene returns within a few seconds instead of a frozen moon staying up past wake time.
 
 ### What only the real board can show
 

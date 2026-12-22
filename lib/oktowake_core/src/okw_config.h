@@ -85,3 +85,9 @@
 #define GPIO_WAKE_FAULT_COUNT  20              // touch-pin wake-ups with no actual touch...
 #define GPIO_WAKE_FAULT_WINDOW_MS 60000UL      // ...within a minute means the pin is stuck:
 #define GPIO_WAKE_MUTE_MS      600000UL        // stop waking on it for 10 minutes
+
+// Clock keeping. In light sleep the ESP32 keeps time from a rough internal
+// oscillator; the RTC chip on the board has a crystal. Check against it this
+// often, and correct the system clock when they differ by this much or more.
+#define RTC_RESYNC_MS          60000UL          // one I2C read a minute
+#define RTC_RESYNC_MIN_DRIFT_S 2

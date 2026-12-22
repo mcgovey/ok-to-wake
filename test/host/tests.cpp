@@ -589,6 +589,26 @@ TEST("battery: sleeps most of the night and the light still changes on time") {
   CHECK(r.pres.shown().scene == Scene::Wake);
 }
 
+TEST("battery: a drifting internal clock is pulled back to the RTC, so green is on time") {
+  // Example drift: the internal clock runs 2% fast while asleep (the real figure
+  // on this board is unknown; /status reports the corrections it makes).
+  Rig r(nyc(2026, 12, 21, 18, 50));
+  r.battery();
+  r.sleepClockError = 0.02;
+  r.policy.ntpSynced(r.now());
+  r.idle(2000);
+  time_t greenAt = 0, end = nyc(2026, 12, 22, 7, 5);
+  while (r.trueNow() < end) {
+    r.step(r.rest);
+    if (!greenAt && r.pres.shown().scene == Scene::Wake) greenAt = r.trueNow();
+  }
+  long early = (long)(nyc(2026, 12, 22, 7, 0) - greenAt);
+  std::printf("    green came %ld s early by the real clock (internal clock %+.0f s off at the end)\n",
+              early, r.sysErrMs / 1000.0);
+  CHECK(greenAt != 0);
+  CHECK(early <= 2 && early >= -2);
+}
+
 TEST("battery: pick-up still shows the clock while the board sleeps") {
   Rig r(nyc(2026, 12, 22, 2, 0));
   r.battery();

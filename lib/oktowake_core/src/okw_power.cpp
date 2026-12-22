@@ -77,4 +77,18 @@ void TouchWakeGuard::onWake(uint32_t ms, bool realTouch) {
   }
 }
 
+bool ClockKeeper::due(uint32_t ms) const { return !checked_ || (uint32_t)(ms - lastMs_) >= RTC_RESYNC_MS; }
+
+long ClockKeeper::check(uint32_t ms, time_t sys, time_t rtc, bool rtcOk) {
+  checked_ = true;
+  lastMs_ = ms;
+  if (!rtcOk) return 0;
+  lastDriftS = (long)(sys - rtc);
+  if (lastDriftS >= RTC_RESYNC_MIN_DRIFT_S || lastDriftS <= -RTC_RESYNC_MIN_DRIFT_S) {
+    corrections++;
+    return -lastDriftS;
+  }
+  return 0;
+}
+
 }  // namespace okw
