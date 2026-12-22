@@ -92,9 +92,9 @@ struct Rig {
     app.setPower(power);
     app.setWifiOn(plan.wifi);
     app.setApOn(plan.ap);
-    // touch is polled faster on the board; two polls per tick here
-    for (int k = 0; k < 2; k++) {
-      auto ev = touch.feed(fingers, tx, ty, ms - 25 + 25 * k);
+    // touch is polled every TOUCH_POLL_MS on the board; five polls per 50 ms tick here
+    for (int k = 0; k < 5; k++) {
+      auto ev = touch.feed(fingers, tx, ty, ms - 40 + 10 * k);
       if (ev == okw::TouchTracker::Event::Tap) app.tap(touch.x(), touch.y(), ms, now());
       else if (ev == okw::TouchTracker::Event::LongPress) app.longPress(ms, now());
     }

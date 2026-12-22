@@ -207,7 +207,8 @@ void Presenter::tick(const Frame &f, uint32_t ms) {
       render(f, cv_);
       ops_.flush();
       redraws++;
-      if (!powered_) { ops_.setPower(true); powered_ = true; }
+      panelCommands++;
+      dark_ = false;
     }
   }
   // Ease brightness by one step per 12 ms of real time, however often tick() runs.
@@ -220,12 +221,13 @@ void Presenter::tick(const Frame &f, uint32_t ms) {
     if (diff > 0) cur_ = (uint8_t)(cur_ + (diff < move ? diff : move));
     else cur_ = (uint8_t)(cur_ - (-diff < move ? -diff : move));
     ops_.setBrightness(cur_);
+    panelCommands++;
   }
-  if (cur_ == 0 && target_ == 0 && powered_) {
+  if (cur_ == 0 && target_ == 0 && !dark_) {
     cv_.fillScreen(0);
     ops_.flush();
-    ops_.setPower(false);
-    powered_ = false;
+    panelCommands++;
+    dark_ = true;
   }
 }
 

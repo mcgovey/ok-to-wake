@@ -40,6 +40,7 @@
 #include "okw_render.h"
 #include "pmu.h"
 #include "web_page.h"
+#include "olog.h"
 
 // 0 = detect from the touch chip, 1 = original board, 2 = V2 board
 #ifndef BOARD_VERSION
@@ -186,7 +187,7 @@ static void i2cWrite(uint8_t addr, uint8_t reg, uint8_t v) {
 // TCA9554 pins 0-2 hold display/touch in reset; Waveshare's examples pulse them.
 void expanderResetPulse() {
   int cfg = i2cRead(TCA9554_ADDR, 0x03), out = i2cRead(TCA9554_ADDR, 0x01);
-  if (cfg < 0 || out < 0) { Serial.println("[boot] TCA9554 expander not found"); return; }
+  if (cfg < 0 || out < 0) { LOGLN("[boot] TCA9554 expander not found"); return; }
   i2cWrite(TCA9554_ADDR, 0x03, cfg & ~0x07);
   i2cWrite(TCA9554_ADDR, 0x01, out & ~0x07);
   delay(20);
@@ -223,7 +224,7 @@ void startDemo() {
   demoStartMs = millis();
   demoOn = true;
   app.setTimeValid(true);
-  Serial.println("[demo] playing 24 h in 2 min");
+  LOGLN("[demo] playing 24 h in 2 min");
 }
 
 // ---- Time: RTC <-> system clock <-> NTP ----------------------------------------------
@@ -243,10 +244,10 @@ bool readRtc(time_t &t) {
 
 void rtcToSystem() {
   time_t t;
-  if (!readRtc(t)) { if (rtcOk) Serial.println("[time] RTC lost power; waiting for Wi-Fi time"); return; }
+  if (!readRtc(t)) { if (rtcOk) LOGLN("[time] RTC lost power; waiting for Wi-Fi time"); return; }
   struct timeval tv = {t, 0};
   settimeofday(&tv, nullptr);
-  Serial.printf("[time] from RTC: %ld\n", (long)t);
+  LOGF("[time] from RTC: %ld\n", (long)t);
 }
 
 // Once a minute: pull the system clock back to the RTC if it has drifted
@@ -262,7 +263,7 @@ void keepClock(uint32_t ms) {
     gettimeofday(&tv, nullptr);
     tv.tv_sec += adj;
     settimeofday(&tv, nullptr);
-    Serial.printf("[time] internal clock was %ld s off the RTC; corrected\n", -adj);
+    LOGF("[time] internal clock was %ld s off the RTC; corrected\n", -adj);
   }
 }
 
@@ -272,7 +273,7 @@ void systemToRtc() {
   struct tm u;
   gmtime_r(&t, &u);
   rtc.setDateTime(RTC_DateTime(u));
-  Serial.println("[time] RTC updated");
+  LOGLN("[time] RTC updated");
 }
 
 void applyTimezone() {
@@ -288,7 +289,7 @@ uint32_t tapCount = 0, longCount = 0, pickupCount = 0;
 void logChanges(const okw::Frame &f) {
   if (f.screen != lastLoggedScreen || f.scene != lastLoggedScene) {
     const char *scr = f.screen == okw::Screen::Clock ? "clock" : f.screen == okw::Screen::Edit ? "edit" : "scene";
-    Serial.printf("[screen] %s / %s, brightness %u (last trigger: %s)\n", scr, okw::sceneName(f.scene), f.brightness,
+    LOGF("[screen] %s / %s, brightness %u (last trigger: %s)\n", scr, okw::sceneName(f.scene), f.brightness,
                   app.lastReason);
     lastLoggedScreen = f.screen;
     lastLoggedScene = f.scene;
@@ -316,7 +317,7 @@ void pollPower(uint32_t ms, bool force = false) {
   if (changed) {
     char b[40];
     okw::batterySummary(power, b, sizeof b);
-    Serial.printf("[power] %s (%u mV)\n", b, power.mv);
+    LOGF("[power] %s (%u mV)\n", b, power.mv);
   }
 }
 
@@ -326,7 +327,7 @@ float ax = 0, ay = 0, az = 0;
 float jitter = 0, prevAx = 0, prevAy = 0, prevAz = 0;   // running sensor-jitter estimate (g)
 
 void pollTouch(uint32_t ms) {
-  if (!touchOk || ms - lastTouchPoll < 25) return;
+  if (!touchOk || ms - lastTouchPoll < TOUCH_POLL_MS) return;
   lastTouchPoll = ms;
   int fingers = (int)touchChip->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER);
   int x = -1, y = -1;
@@ -334,15 +335,31 @@ void pollTouch(uint32_t ms) {
     x = (int)touchChip->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_X);
     y = (int)touchChip->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_Y);
   }
+  // Raw reads: every change in finger count, and position changes while held.
+  static int lastF = 0, lastX = -1, lastY = -1;
+  if (fingers != lastF || (fingers > 0 && (abs(x - lastX) > 3 || abs(y - lastY) > 3))) {
+    DLOGF("[touch-raw] fingers %d at %d,%d", fingers, x, y);
+    lastF = fingers; lastX = x; lastY = y;
+  }
+  bool wasPressing = touchTracker.pressing();
   auto ev = touchTracker.feed(fingers, x, y, ms);
+  if (touchTracker.pressing() != wasPressing)
+    DLOGF("[touch] %s", touchTracker.pressing() ? "press started" : "released");
   if (ev == okw::TouchTracker::Event::Tap) {
     tapCount++;
-    Serial.printf("[touch] tap at %d,%d\n", touchTracker.x(), touchTracker.y());
+    okw::Screen before = app.screen();
+    unsigned shows = app.clockShows;
     app.tap(touchTracker.x(), touchTracker.y(), ms, appNow());
+    LOGF("[touch] tap at %d,%d: screen %d -> %d, clock shown %s%s%s", touchTracker.x(), touchTracker.y(), (int)before,
+         (int)app.screen(), app.clockShows > shows ? "yes" : "no",
+         app.muted(okw::Source::Touch, ms) ? ", TOUCH MUTED (too many taps)" : "",
+         realTimeValid() || demoOn ? "" : ", NO TIME YET so the clock can't show");
   } else if (ev == okw::TouchTracker::Event::LongPress) {
     longCount++;
-    Serial.println("[touch] long press");
+    okw::Screen before = app.screen();
     app.longPress(ms, appNow());
+    LOGF("[touch] long press: screen %d -> %d%s", (int)before, (int)app.screen(),
+         realTimeValid() || demoOn ? "" : " (ignored: no time yet)");
   }
 }
 
@@ -355,9 +372,15 @@ void pollMotion(uint32_t ms) {
   float d = fabsf(x - prevAx) + fabsf(y - prevAy) + fabsf(z - prevAz);
   prevAx = x; prevAy = y; prevAz = z;
   jitter += 0.02f * (d / 3.0f - jitter);
+  static uint32_t lastImuLog = 0;
+  if (OKW_DIAG && ms - lastImuLog >= 1000) {
+    lastImuLog = ms;
+    DLOGF("[imu] %.3f,%.3f,%.3f tilt %.1f jolts %d moving %d armed %d jitter %.4f", x, y, z, motion.tilt(),
+          motion.jolts(), motion.moving(), motion.armed(), jitter);
+  }
   if (motion.feed(x, y, z, ms)) {
     pickupCount++;
-    Serial.printf("[motion] picked up: tilt %.1f deg, jolts %d\n", motion.tilt(), motion.jolts());
+    LOGF("[motion] picked up: tilt %.1f deg, jolts %d\n", motion.tilt(), motion.jolts());
     app.pickedUp(ms);
   } else if (motion.moving()) {
     app.stillHandling(ms);
@@ -379,10 +402,11 @@ void ensureWebServer() {
   server.on("/save", HTTP_POST, handleSave);
   server.on("/action", HTTP_POST, handleAction);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/log", HTTP_GET, []() { server.send(200, "text/plain", logDump()); });
   server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
   server.begin();
   serverStarted = true;
-  Serial.println("[web] server started");
+  LOGLN("[web] server started");
 }
 
 void setAP(bool on) {
@@ -391,12 +415,12 @@ void setAP(bool on) {
     WiFi.mode(wifiSsid.length() ? WIFI_AP_STA : WIFI_AP);
     WiFi.softAP(SETUP_AP_NAME, SETUP_AP_PASS);
     dns.start(53, "*", WiFi.softAPIP());
-    Serial.printf("[wifi] setup hotspot on: %s\n", SETUP_AP_NAME);
+    LOGF("[wifi] setup hotspot on: %s\n", SETUP_AP_NAME);
   } else {
     dns.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
-    Serial.println("[wifi] setup hotspot off");
+    LOGLN("[wifi] setup hotspot off");
   }
   apOn = on;
   app.setApOn(on);
@@ -426,14 +450,14 @@ void stopWiFi() {
   WiFi.mode(WIFI_OFF);
   radioOn = false;
   wasConnected = false;
-  Serial.println("[wifi] off (battery saver)");
+  LOGLN("[wifi] off (battery saver)");
 }
 
 // Turns the radio and hotspot on or off as okw::PowerPolicy says.
 void applyPlan() {
   if (plan.wifi && !radioOn) {
     radioOn = true;
-    Serial.printf("[wifi] on%s\n", plan.syncing ? " for the daily time sync" : "");
+    LOGF("[wifi] on%s\n", plan.syncing ? " for the daily time sync" : "");
     if (plan.ap) setAP(true);
     startSTA();
   } else if (!plan.wifi && radioOn) {
@@ -447,7 +471,7 @@ void wifiTick(uint32_t ms) {
   if (!radioOn) return;
   bool up = WiFi.status() == WL_CONNECTED;
   if (up && !wasConnected) {
-    Serial.printf("[wifi] connected: %s\n", WiFi.localIP().toString().c_str());
+    LOGF("[wifi] connected: %s\n", WiFi.localIP().toString().c_str());
     if (!mdnsOn && MDNS.begin(MDNS_NAME)) { MDNS.addService("http", "tcp", 80); mdnsOn = true; }
     if (!sntpStarted) {
       sntp_set_time_sync_notification_cb(onNtpSync);
@@ -457,14 +481,14 @@ void wifiTick(uint32_t ms) {
       esp_sntp_restart();   // Wi-Fi was off; ask for the time again now that it's back
     }
   }
-  if (!up && wasConnected) Serial.println("[wifi] lost connection; clock keeps running");
+  if (!up && wasConnected) LOGLN("[wifi] lost connection; clock keeps running");
   wasConnected = up;
   if (ntpJustSynced) {
     ntpJustSynced = false;
     ntpEverSynced = true;
     policy.ntpSynced(time(nullptr));
     systemToRtc();
-    Serial.println("[time] synced from the internet");
+    LOGLN("[time] synced from the internet");
   }
 }
 
@@ -593,18 +617,18 @@ void handleStatus() {
 
 // ---- Setup / loop ----------------------------------------------------------------------------------
 void setup() {
-  Serial.begin(115200);
+  logInit();
   setCpuFrequencyMhz(CPU_MHZ);   // Kev's battery saver: plenty for a 1 fps screen
   delay(200);
-  Serial.printf("\n[boot] Ok-to-wake starting (reset reason %d)\n", (int)esp_reset_reason());
+  LOGF("[boot] Ok-to-wake starting (reset reason %d)\n", (int)esp_reset_reason());
   loadSettings();
   applyTimezone();
 
   Wire.begin(IIC_SDA, IIC_SCL);
   expanderResetPulse();
 
-  if (pmuReader.begin()) Serial.println("[boot] battery chip ok");
-  else Serial.println("[boot] battery chip NOT FOUND; treating as USB power");
+  if (pmuReader.begin()) LOGLN("[boot] battery chip ok");
+  else LOGLN("[boot] battery chip NOT FOUND; treating as USB power");
   pollPower(millis(), true);
 
   boardVersion = BOARD_VERSION;
@@ -616,10 +640,10 @@ void setup() {
     }
     if (!boardVersion) {
       boardVersion = 1;
-      Serial.println("[boot] touch chip not found; assuming original board (set BOARD_VERSION=2 if yours is V2)");
+      LOGLN("[boot] touch chip not found; assuming original board (set BOARD_VERSION=2 if yours is V2)");
     }
   }
-  Serial.printf("[boot] board version %d\n", boardVersion);
+  LOGF("[boot] board version %d\n", boardVersion);
 
   if (boardVersion == 2) {
     panel = new Arduino_CO5300(bus, GFX_NOT_DEFINED, 0, SCREEN_W, SCREEN_H, 16, 0, 0, 0);
@@ -629,12 +653,7 @@ void setup() {
     touchChip.reset(new Arduino_FT3x68(iicBus, FT3168_ADDR, DRIVEBUS_DEFAULT_VALUE, TP_INT, touchISR));
   }
 
-  gfxCanvas = new Arduino_Canvas(SCREEN_W, SCREEN_H, panel);
-  if (!gfxCanvas->begin()) Serial.println("[boot] display start failed");
-  panel->setBrightness(0);
-  gfxCanvas->fillScreen(0);
-  gfxCanvas->flush();
-
+  // Same order as Waveshare's examples: touch chip first, then the display.
   for (int i = 0; i < 3 && !touchOk; i++) { touchOk = touchChip->begin(); if (!touchOk) delay(200); }
   if (touchOk) {
     if (boardVersion == 2)
@@ -644,10 +663,18 @@ void setup() {
       touchChip->IIC_Write_Device_State(Arduino_IIC_Touch::Device::TOUCH_POWER_MODE,
                                         Arduino_IIC_Touch::Device_Mode::TOUCH_POWER_MONITOR);
   }
-  Serial.printf("[boot] touch %s\n", touchOk ? "ok" : "NOT FOUND");
+  LOGF("[boot] touch %s (%s, %s mode)", touchOk ? "ok" : "NOT FOUND", boardVersion == 2 ? "CST820" : "FT3168",
+       boardVersion == 2 ? "periodic interrupt" : "monitor");
+
+  gfxCanvas = new Arduino_Canvas(SCREEN_W, SCREEN_H, panel);
+  if (!gfxCanvas->begin()) LOGLN("[boot] display start failed");
+  panel->setBrightness(0);
+  gfxCanvas->fillScreen(0);
+  gfxCanvas->flush();
+
 
   rtcOk = rtc.begin(Wire, IIC_SDA, IIC_SCL);
-  Serial.printf("[boot] RTC %s\n", rtcOk ? "ok" : "NOT FOUND");
+  LOGF("[boot] RTC %s\n", rtcOk ? "ok" : "NOT FOUND");
   rtcToSystem();
 
   imuOk = imu.begin(Wire, QMI_ADDR, IIC_SDA, IIC_SCL);
@@ -655,7 +682,7 @@ void setup() {
     imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_0);
     imu.enableAccelerometer();
   }
-  Serial.printf("[boot] IMU %s\n", imuOk ? "ok" : "NOT FOUND");
+  LOGF("[boot] IMU %s\n", imuOk ? "ok" : "NOT FOUND");
 
   // Wi-Fi and the web server start from loop(), when the power policy says so.
   WiFi.mode(WIFI_OFF);
@@ -669,6 +696,23 @@ void setup() {
   wdt.trigger_panic = true;
   if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
   enableLoopWDT();
+
+  char b[40];
+  okw::batterySummary(power, b, sizeof b);
+  time_t t = time(nullptr);
+  struct tm lt;
+  localtime_r(&t, &lt);
+  LOGF("[boot] ready: diag %d, sleep %s, time %s (%02d:%02d:%02d %s), power %s, wifi saved %s",
+       OKW_DIAG,
+#ifdef OKW_NO_SLEEP
+       "OFF (test build)",
+#else
+       "on battery only",
+#endif
+       realTimeValid() ? "valid" : "NOT SET", lt.tm_hour, lt.tm_min, lt.tm_sec, tzString.c_str(), b,
+       wifiSsid.length() ? "yes" : "no");
+  LOGF("[boot] schedule: wake %02d:%02d weekdays, %02d:%02d weekends, bed %02d:%02d, night level %d",
+       S.wakeWd / 60, S.wakeWd % 60, S.wakeWe / 60, S.wakeWe % 60, S.bed / 60, S.bed % 60, S.nightLvl);
 }
 
 // ---- Light sleep on battery ---------------------------------------------------------------------
@@ -685,7 +729,17 @@ void maybeSleep(uint32_t ms) {
   si.screenIsScene = app.screen() == okw::Screen::Scene;
   si.previewOrDemo = demoOn || app.previewActive(ms);
   uint32_t slice = okw::planSleepMs(si);
-  if (!slice) { delay(2); return; }
+#ifdef OKW_NO_SLEEP
+  slice = 0;
+#endif
+  static uint32_t lastSlice = 1;
+  if ((slice > 0) != (lastSlice > 0)) {
+    LOGF("[sleep] %s (battery %d wifi %d pressing %d moving %d fading %d screen %d preview %d)",
+         slice ? "light sleep allowed" : "staying awake", si.onBattery, si.wifiOn, si.pressing, si.moving,
+         !si.presenterSettled, (int)app.screen(), si.previewOrDemo);
+    lastSlice = slice;
+  }
+  if (!slice) { delay(1); return; }
 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup((uint64_t)slice * 1000ULL);
@@ -710,12 +764,13 @@ void maybeSleep(uint32_t ms) {
   lastImu = 0;
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
     gpioWakes++;
+    DLOGF("[sleep] woken by the touch pin");
     uint32_t now = millis();
     int fingers = touchOk ? (int)touchChip->IIC_Read_Device_Value(
                                 Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER)
                           : 0;
     wakeGuard.onWake(now, fingers > 0);
-    if (wakeGuard.muted(now)) Serial.println("[sleep] touch pin keeps waking the board with no touch; ignoring it for 10 min");
+    if (wakeGuard.muted(now)) LOGLN("[sleep] touch pin keeps waking the board with no touch; ignoring it for 10 min");
   }
 }
 
@@ -733,7 +788,7 @@ void loop() {
 
   if (demoOn && ms - demoStartMs >= DEMO_MS) {
     demoOn = false;
-    Serial.println("[demo] done");
+    LOGLN("[demo] done");
   }
   keepClock(ms);
   app.setTimeValid(demoOn || realTimeValid());
@@ -745,19 +800,37 @@ void loop() {
   if (app.takeSettingsChanged()) saveSettings();
   if (app.takeWifiToggle()) {
     policy.toggleWifiWindow(ms);
-    Serial.printf("[wifi] 5-minute window %s from the screen\n", policy.wifiWindowOpen(ms) ? "opened" : "closed");
+    LOGF("[wifi] 5-minute window %s from the screen\n", policy.wifiWindowOpen(ms) ? "opened" : "closed");
   }
 
   okw::Frame f = app.frame(ms, now);
   logChanges(f);
+  static uint8_t lastTarget = 255;
+  static bool lastLit = true;
   presenter.tick(f, ms);
+  if (f.brightness != lastTarget || presenter.powered() != lastLit) {
+    LOGF("[panel] target brightness %u, now %u, %s", f.brightness, presenter.brightness(),
+         presenter.powered() ? "lit" : "dark (black frame, brightness 0)");
+    lastTarget = f.brightness;
+    lastLit = presenter.powered();
+  }
+
+  // loop timing: a slow loop means missed taps
+  static uint32_t loopStart = 0, worst = 0, lastTimingLog = 0;
+  if (loopStart) { uint32_t d = ms - loopStart; if (d > worst) worst = d; }
+  loopStart = ms;
+  if (OKW_DIAG && ms - lastTimingLog >= 10000) {
+    DLOGF("[loop] slowest pass in the last 10 s: %lu ms", (unsigned long)worst);
+    worst = 0;
+    lastTimingLog = ms;
+  }
 
   // once a minute: one line of sensor health on the serial monitor
   if (ms - lastHealthLog > 60000) {
     lastHealthLog = ms;
     char b[40];
     okw::batterySummary(power, b, sizeof b);
-    Serial.printf("[health] accel %.2f,%.2f,%.2f jitter %.4f g tilt %.1f armed %d | taps %lu pickups %lu clock %lu"
+    LOGF("[health] accel %.2f,%.2f,%.2f jitter %.4f g tilt %.1f armed %d | taps %lu pickups %lu clock %lu"
                   " | %s, wifi %d, asleep %.0f%%\n",
                   ax, ay, az, jitter, motion.tilt(), motion.armed(), (unsigned long)tapCount,
                   (unsigned long)pickupCount, (unsigned long)app.clockShows, b, radioOn, 100.0 * uptimeAsleepMs / ms);

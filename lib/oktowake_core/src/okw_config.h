@@ -34,6 +34,8 @@
 #define FAULT_WINDOW_MS        120000UL   // 2 minutes
 #define FAULT_MAX_EVENTS       12         // more than this many triggers in the window...
 #define FAULT_MUTE_MS          600000UL   // ...mutes that input for 10 minutes
+#define TOUCH_FAULT_MAX_EVENTS 30         // touch is held to a looser limit: a person tapping hard
+#define TOUCH_FAULT_MUTE_MS    120000UL   // at a screen that seems dead must not get locked out for long
 #define FAULT_CAP_HITS         3          // clock held to its time cap this many times...
 #define FAULT_CAP_WINDOW_MS    300000UL   // ...within 5 minutes also mutes motion
 
@@ -49,6 +51,7 @@
 #define MOTION_BOOT_SETTLE_MS  3000UL     // ignore everything right after start
 
 // Touch gestures
+#define TOUCH_POLL_MS          10UL       // read the touch chip this often (Waveshare's examples: 10 ms)
 #define TOUCH_CONFIRM_READS    2          // finger seen this many polls in a row before a press counts
 #define TOUCH_RELEASE_MS       150UL      // no finger this long = released
 #define TOUCH_TAP_MAX_MS       1000UL

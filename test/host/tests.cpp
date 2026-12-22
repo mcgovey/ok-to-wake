@@ -210,7 +210,8 @@ TEST("pick-up: shows the clock once, then the screen goes dark again (daytime)")
   r.idle(CLOCK_SHOW_MS + 5000);   // put down: clock times out, fade, power off
   CHECK(r.app.screen() == Screen::Scene);
   CHECK(r.panel.dark());
-  CHECK(!r.panel.power);
+  CHECK(r.panel.power);            // never put to sleep: black frame at brightness 0
+  CHECK(r.panel.brightness == 0);
   r.idle(60000);
   CHECK_EQ(r.app.clockShows, 1u);  // no re-trigger after setting it down
 }
@@ -296,8 +297,9 @@ TEST("touch: flickering touch chip can't keep the clock on") {
   }
   on = r.msOnClock;
   std::printf("    phantom taps every second for 10 min: clock on %.0f s\n", on / 1000.0);
-  CHECK(r.app.muted(okw::Source::Touch, r.ms) || r.app.screen() == Screen::Scene);
-  CHECK(on < 60000);
+  // Touch is muted for 2 minutes after 30 taps in 2 minutes, so a broken chip
+  // keeps the clock up at most about a fifth of the time.
+  CHECK(on < 180000);
 }
 
 TEST("touch: stuck finger reading gives one long press, no taps") {
@@ -798,7 +800,7 @@ static bool allAmber(const SoftCanvas &cv, int *lit) {
   return true;
 }
 
-TEST("#3: setup and 'Getting the time' screens are amber and as dim as the night light") {
+TEST("#3: setup and 'Getting the time' screens are amber and still readable in daylight") {
   okw::Settings s;
   for (bool ap : {true, false}) {
     okw::App a(s);
@@ -810,6 +812,35 @@ TEST("#3: setup and 'Getting the time' screens are amber and as dim as the night
     int lit = 0;
     bool amber = allAmber(cv, &lit);
     CHECK_MSG(amber && lit > 100, "%s screen: amber %d, lit pixels %d", ap ? "setup" : "getting-the-time", amber, lit);
-    if (!ap) CHECK_MSG(f.brightness <= okw::nightBrightness(s), "getting-the-time brightness %u", f.brightness);
+    CHECK_MSG(f.brightness == 15, "setup brightness %u", f.brightness);   // visible in daylight, never black
   }
+}
+
+// ---- Touch, after the Dec 22 afternoon flash ----------------------------------
+TEST("touch: a frustrated parent tapping 25 times in 30 s gets the clock every time") {
+  Rig r(nyc(2026, 12, 22, 15, 11));
+  r.idle(5000);
+  int shown = 0;
+  for (int i = 0; i < 25; i++) {
+    unsigned before = r.app.clockShows;
+    r.tapAt(184, 100);
+    if (r.app.clockShows > before) shown++;
+    r.idle(900);
+  }
+  std::printf("    25 taps in ~30 s: clock shown %d times, touch muted: %s\n", shown,
+              r.app.muted(okw::Source::Touch, r.ms) ? "yes" : "no");
+  CHECK_EQ(shown, 25);
+  CHECK(!r.app.muted(okw::Source::Touch, r.ms));
+}
+
+TEST("touch: a quick 40 ms tap counts") {
+  Rig r(nyc(2026, 12, 22, 15, 11));
+  r.idle(5000);
+  // one 50 ms tick with the finger down = 5 polls at 10 ms; a 40 ms tap is 4 of them
+  okw::TouchTracker t;
+  int taps = 0;
+  uint32_t ms = 1000;
+  for (int i = 0; i < 4; i++, ms += 10) if (t.feed(1, 100, 100, ms) == okw::TouchTracker::Event::Tap) taps++;
+  for (int i = 0; i < 30; i++, ms += 10) if (t.feed(0, -1, -1, ms) == okw::TouchTracker::Event::Tap) taps++;
+  CHECK_EQ(taps, 1);
 }
