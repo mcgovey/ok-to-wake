@@ -2,7 +2,7 @@
 
 Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (1.8" 368x448 AMOLED, touch, IMU, RTC).
 
-**In one line:** a dim red-amber moon means stay in bed, a yellow rising sun means almost time, and a green sun means ok to get up; change the wake time by long-pressing the screen for 3 seconds, or at http://oktowake.local.
+**In one line:** a dim red-amber moon means stay in bed, a yellow rising sun means almost time, and a green sun means ok to get up. Long-press the screen for 3 seconds (or use http://oktowake.local) to change the wake time.
 
 ![screens](preview/screens.png)
 
@@ -14,85 +14,102 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (1.8" 368x448 AMOLED, t
 | Last hour before wake | Same moon plus a ring that shrinks to nothing at wake time | Very dim |
 | 15 min before wake | Yellow sun on the horizon (ring keeps shrinking) | A little brighter |
 | Wake time (7:00 AM) for 60 min | Green sun | Moderate (level 5 of 10) |
-| Daytime | Screen off (AMOLED black = pixels off) | Off |
+| Daytime | Screen off | Off |
 
-- **Pick it up** (or tap it): the time shows for 8 seconds, in the same dim color at night. During the day it also shows **nap buttons** (1h, 1.5h, 2h).
-- **Nap:** moon plus a ring that shrinks over the whole nap, then green for 20 minutes, then dark. Long-press 3 s during a nap to end it. You can also start or end a nap from the web page.
-- **Long-press 3 s** (outside a nap): edit wake times, Mon-Fri and Sat-Sun, in 15-minute steps. Tap Done, or it saves itself after 20 s.
-- **Burn-in protection:** the whole picture drifts up to 16 px, moving a little every 90 s, so no pixel stays lit in one place all night. The screen is fully off in the daytime.
-- Brightness changes fade in and out over about a second rather than snapping.
+- **Pick it up** (or tap it): the time shows for 8 seconds, in the same dim color at night, then the screen goes back to what it was. It stays up while you're still moving it, but never more than 20 seconds. During the day it also offers **nap buttons** (1h, 1.5h, 2h).
+- **Nap:** moon plus a ring that shrinks over the whole nap, then green for 20 minutes, then dark. Long-press 3 s during a nap to end it.
+- **Long-press 3 s** (outside a nap): edit wake times, Mon-Fri and Sat-Sun, in 15-minute steps.
+- **Burn-in protection:** the picture drifts up to 16 px, a little every 90 s. The screen is fully off in the daytime.
 
-Weekend wake defaults to the same time as weekdays, so it does nothing unless you change Sat-Sun.
+## How it's tested before it touches the board
+
+All of the logic (schedule, nap, pick-up detection, touch gestures, timeouts, what's drawn, when the screen fades and turns off) lives in `lib/oktowake_core/`, which is plain C++ with no Arduino code. The board firmware (`ok_to_wake/ok_to_wake.ino`) is only glue: it reads the sensors, passes them in, and pushes the pixels out. The same core runs on your Mac in tests:
+
+```bash
+make -C test/host test      # ~2 s: 31 tests, 500+ checks
+make -C test/host frames    # renders every screen and a simulated night to test/host/out/
+```
+
+It needs only a C++ compiler (Xcode's command line tools on a Mac). GitHub runs both, plus the firmware build, on every push (`.github/workflows/ci.yml`), and attaches the rendered screens and the firmware to each run.
+
+What the tests drive, in simulated time:
+- **Schedule:** exact minute boundaries on weekdays and weekends; the ring; bedtime after midnight; two weeks with exactly 4 changes a day; **both daylight-saving changes** (no dark gaps overnight, green at 7:00 local).
+- **Pick-up:** 10 minutes untouched at several angles and sensor-noise levels shows the clock **zero** times; a real pick-up shows it once and the screen goes dark again; 30 knocks on the nightstand show nothing; setting it down at a new angle doesn't stick; a sensor stuck "on" can't keep the clock up (it's capped, then muted).
+- **Touch:** tap shows the clock for 8 s; glitchy single reads aren't taps; a flickering touch chip can't keep the clock on; a stuck reading gives one long press and nothing else; edit screen, + and -, Done, timeout; nap buttons; ending a nap.
+- **The panel:** a fake panel records what a person in the room would actually see. A full simulated day checks every minute that the daytime screen is dark and the night screen is lit.
+- **Wi-Fi:** hotspot only after 3 minutes without Wi-Fi; a night without Wi-Fi doesn't change the light.
+
+`make frames` writes these, using the firmware's real drawing code:
+
+| File | What it shows |
+|---|---|
+| `screens.png` | every screen |
+| `night-every-30min.png` | 6 PM to 9 AM as the panel shows it, with brightness |
+| `pickup-2am.png` / `pickup-1pm.png` | picking it up and putting it back, second by second |
+| `timeline.csv` | minute by minute: scene, brightness, panel power, ring, drift |
+
+![a night](preview/night.png)
+![pick-up at 2 AM](preview/pickup-2am.png)
+
+### The bug you hit (clock never going away)
+
+The first version decided "picked up" by comparing against a resting position that only reset after 2 seconds of near-perfect stillness, and it kept the clock up for as long as it saw movement, with no limit. With the board standing upright and about 0.01 g of sensor jitter, it never reset, so it saw "movement" forever. The test `bug: old pick-up check...` runs that old code: untouched for 10 minutes, it spends 600 of 600 seconds on the clock. The new detector lets the resting position drift slowly and must see the board settle before it can fire again. The clock now has a hard 20-second cap, and an input that misbehaves gets muted for 10 minutes. The jitter level on your board isn't confirmed yet; `/status` and the serial log now show it.
+
+### What only the real board can show
+
+The tests prove the logic and the pixels. They can't prove:
+- that the panel's brightness and power commands do what the driver says (does level 1 show anything in a dark room, does "off" really go black),
+- the real touch chip and motion sensor readings on your board,
+- Wi-Fi, internet time and the RTC.
+
+For those there are two quick checks on the device:
+1. **Play a whole day in 2 minutes:** a button on the settings page runs 6 PM to 6 PM on the real screen. This checks colors, brightness and fades in 2 minutes instead of a night.
+2. **http://oktowake.local/status** shows live sensor readings: board version, touch/RTC/IMU found, accelerometer jitter and tilt, counts of taps, pick-ups and clock showings, the last trigger, and whether an input was muted. The serial log (`pio device monitor`) prints a line for every screen change and the reason for it, plus a health line every minute.
+
+A full-board simulator isn't practical for this board. Wokwi (the usual ESP32 simulator) has no model of this AMOLED panel, its touch chip or its motion sensor. The host tests above cover the same logic and run in seconds.
 
 ## Flash it from your Mac
 
-Plug the board into the Mac with a USB-C **data** cable.
+Plug the board in with a USB-C **data** cable.
 
-### Option A: flash the ready-made image (quickest, no build)
-
+**Ready-made image (no build):**
 ```bash
-cd ok-to-wake/firmware
-python3 -m pip install --user esptool        # or: brew install esptool
-python3 -m esptool --chip esp32s3 write-flash 0x0 ok-to-wake-factory.bin
+python3 -m pip install --user esptool
+python3 -m esptool --chip esp32s3 write-flash 0x0 firmware/ok-to-wake-factory.bin
 ```
+If it can't connect, hold **BOOT**, tap **RESET**, release BOOT, and run it again; tap RESET when it finishes.
 
-esptool finds the port by itself (it shows up as `/dev/cu.usbmodem...`). If it can't connect, hold **BOOT**, tap **RESET**, release BOOT, and run it again; then tap RESET once it finishes. Older esptool versions spell the command `write_flash`.
-
-### Option B: build and flash with PlatformIO (to change the code)
-
+**Build it yourself (PlatformIO):**
 ```bash
 brew install platformio
-cd ok-to-wake
-pio run -t upload          # first run downloads the ESP32 toolchain (a few hundred MB)
-pio device monitor         # optional: see the startup log at 115200 baud
+make -C test/host test     # prove it first
+pio run -t upload
+pio device monitor         # watch the log
 ```
 
-`platformio.ini` uses Arduino-ESP32 core 3.3.11 (the version Waveshare's own CI builds with) through the pioarduino platform, the 16 MB flash / 8 MB octal PSRAM board profile, and the bundled libraries in `lib/`.
+**Arduino IDE:** install "esp32 by Espressif Systems" 3.3.x, copy every folder in `lib/` (including `oktowake_core`) into `~/Documents/Arduino/libraries/`, open `ok_to_wake/ok_to_wake.ino`, and choose ESP32S3 Dev Module, Flash Size 16MB, PSRAM OPI, Partition Scheme 16M Flash (3MB APP/9.9MB FATFS), USB CDC On Boot Enabled.
 
-### Option C: Arduino IDE
+## First-time setup
 
-Install "esp32 by Espressif Systems" 3.3.x in Boards Manager, copy the folders in `lib/` into `~/Documents/Arduino/libraries/`, open `ok_to_wake/ok_to_wake.ino`, then set Board: ESP32S3 Dev Module, Flash Size: 16MB, PSRAM: OPI PSRAM, Partition Scheme: 16M Flash (3MB APP/9.9MB FATFS), USB CDC On Boot: Enabled.
+1. The screen says **Set me up**. On your phone, join **OkToWake-Setup** (password `oktowake`); the page opens (or go to http://192.168.4.1).
+2. Enter your Wi-Fi and wake times, then **Save**. Saving also sets the clock from your phone.
+3. The board joins your Wi-Fi, gets internet time, and turns the setup network off 2 minutes later. After that, settings are at **http://oktowake.local**.
 
-## First-time setup (Wi-Fi and wake time)
+Wi-Fi details are saved on the board, never in the source. If Wi-Fi is gone for 3 minutes, the setup network comes back so you can fix it; the light keeps working from its own clock.
 
-Wi-Fi details are never in the source code. They're saved on the board.
+## Changing behaviour
 
-1. After flashing, the screen says **Set me up**.
-2. On your phone, join the Wi-Fi network **OkToWake-Setup** (password `oktowake`). The settings page should pop up; if not, open http://192.168.4.1.
-3. Enter your home Wi-Fi name and password, the wake times and bedtime, then **Save**. Saving also sets the clock from your phone, so it works right away.
-4. The board joins your Wi-Fi, gets the exact time from the internet, and turns the setup network off about 2 minutes later. Rejoin your home Wi-Fi on the phone.
-5. From then on the settings page is at **http://oktowake.local** on your home network. It also has **Preview** buttons that show each color for 15 seconds, which is the easiest way to pick brightness in her room at night.
+Every default and threshold is in `lib/oktowake_core/src/okw_config.h`: schedule, brightness levels, clock timing, motion thresholds, touch timing, drift. Change one, run `make -C test/host test`, and the tests tell you what it broke before you flash.
 
-If the board can't reach your Wi-Fi for 3 minutes, it turns the setup network back on so you can fix it. The night light keeps working the whole time.
+## Layout
 
-## Time keeping
-
-- Time comes from the internet (NTP) every hour, in New York time with daylight saving handled (`EST5EDT,M3.2.0,M11.1.0`, changeable on the page).
-- Every successful sync is also written to the on-board PCF85063 clock chip (stored as UTC), and the board reads it at startup, so a Wi-Fi outage doesn't matter.
-- Waveshare describes the clock chip as backed by the board's battery, so it should keep time through a power cut when a LiPo is plugged into the battery connector. Without one, after a power cut it shows "Getting the time..." (very dim) until Wi-Fi is back, which takes a few seconds.
-
-## The "picked up" threshold
-
-The motion sensor is read 20 times a second. The time shows when either:
-
-- the board is **tilted more than 20 degrees** from how it was resting (lifting it to look at it always does this), or
-- it's **shaken harder than 0.35 g in at least 4 of the last 6 readings** (about a third of a second of real handling).
-
-A knock on the nightstand is a spike lasting one or two readings and doesn't tilt the board, so it's ignored. After the board sits still for 2 seconds in a new position, that becomes its new resting position, so setting it down at an angle won't keep the clock on. There's a 4-second pause after the clock goes away before motion can bring it back. All of these are in `ok_to_wake/config.h`.
-
-## Changing defaults in code
-
-`ok_to_wake/config.h` has every default: wake times, bedtime, how early yellow starts, how long green stays, ring length, nap length, brightness levels, the setup network name and password, the motion thresholds and the drift amount. Anything saved on the web page overrides these.
-
-## Board versions
-
-Waveshare sells two versions of this board: the original (SH8601 display, FT3168 touch) and V2 (CO5300 display, CST820 touch). The firmware tells them apart at startup from the touch chip's I2C address and uses the right display driver. If it ever guesses wrong, set `-DBOARD_VERSION=1` or `=2` in `platformio.ini`. The startup log prints which one it found.
-
-## What has and hasn't been tested
-
-- It **compiles** for this board with Arduino-ESP32 3.3.11 (about 1.1 MB, 17% of the app space), and the ready-made image comes from that build.
-- The screens were drawn offline with the firmware's own drawing code (pictures above), and the schedule logic was checked minute by minute across a weekday, a weekend day and a nap.
-- It has **not run on real hardware**. Things to check on first boot, in this order: the startup log shows the board version, `Touch ok`, `RTC ok` and `IMU ok`; taps land where you touch; the lowest night brightness is still visible in a dark room (if level 1 shows nothing, use 2 or 3); picking it up shows the time and a knock on the table doesn't.
+```
+lib/oktowake_core/   all the logic and drawing, no hardware (tested on a computer)
+ok_to_wake/          board glue: sensors, display, Wi-Fi, web page
+test/host/           tests, fake panel, screen renderer (make test / make frames)
+firmware/            ready-to-flash image
+lib/*                Waveshare's bundled display, touch and sensor libraries
+```
 
 ## Credits
 

@@ -4,12 +4,10 @@
 //   yellow sun rise = almost time
 //   green sun       = ok to get up (stays on a while, then the screen goes dark)
 //
-// Pick it up (or tap it) to see the time. Long-press 3 s to change wake times.
-// During the day, pick it up or tap it to start a nap.
-// Settings page: http://oktowake.local   (first-time setup: join "OkToWake-Setup")
-//
-// Pins and chips come from Waveshare's own examples
-// (github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.8). Both board versions
+// This file is only the hardware glue: sensors in, pixels out, Wi-Fi, web page.
+// Everything that decides what to show lives in lib/oktowake_core and is tested
+// on a computer (test/host). Pins and chips come from Waveshare's examples
+// (github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.8); both board versions
 // are supported: original SH8601 + FT3168, and V2 CO5300 + CST820.
 
 #include <Arduino.h>
@@ -21,7 +19,6 @@
 #include <Preferences.h>
 #include <time.h>
 #include <sys/time.h>
-#include <math.h>
 #include "esp_sntp.h"
 
 #include "Arduino_GFX_Library.h"
@@ -29,59 +26,60 @@
 #include "SensorPCF85063.hpp"
 #include "SensorQMI8658.hpp"
 
-#include "config.h"
+#include "okw_config.h"
+#include "okw_app.h"
+#include "okw_input.h"
+#include "okw_render.h"
 #include "web_page.h"
-#include "types.h"
 
-// 0 = detect automatically from the touch chip, 1 = original board, 2 = V2 board
+// 0 = detect from the touch chip, 1 = original board, 2 = V2 board
 #ifndef BOARD_VERSION
 #define BOARD_VERSION 0
 #endif
 
-// ---- Pins (Waveshare pin_config.h) ----------------------------------------
+// ---- Pins (Waveshare pin_config.h) -----------------------------------------
 #define LCD_SDIO0 4
 #define LCD_SDIO1 5
 #define LCD_SDIO2 6
 #define LCD_SDIO3 7
-#define LCD_SCLK  11
-#define LCD_CS    12
-#define LCD_W     368
-#define LCD_H     448
-#define IIC_SDA   15
-#define IIC_SCL   14
-#define TP_INT    21
+#define LCD_SCLK 11
+#define LCD_CS 12
+#define IIC_SDA 15
+#define IIC_SCL 14
+#define TP_INT 21
+#define TCA9554_ADDR 0x20
+#define FT3168_ADDR 0x38
+#define CST820_ADDR 0x15
+#define QMI_ADDR 0x6B
 
-#define TCA9554_ADDR  0x20
-#define FT3168_ADDR   0x38
-#define CST820_ADDR   0x15
-#define QMI_ADDR      0x6B
+using okw::SCREEN_H;
+using okw::SCREEN_W;
 
-// ---- Settings ---------------------------------------------------------------
-struct Settings {
-  int wakeWd, wakeWe, bed, almost, green, ring, nap, nightLvl, wakeLvl;
-  String ssid, pass, tz;
-} S;
-
+// ---- Settings (kept on the board, never in source) --------------------------
+okw::Settings S;
+String wifiSsid, wifiPass, tzString;
 Preferences prefs;
 
 void loadSettings() {
   prefs.begin("oktowake", true);
-  S.wakeWd   = prefs.getInt("wakeWd", DEFAULT_WAKE_WEEKDAY);
-  S.wakeWe   = prefs.getInt("wakeWe", DEFAULT_WAKE_WEEKEND);
-  S.bed      = prefs.getInt("bed", DEFAULT_BEDTIME);
-  S.almost   = prefs.getInt("almost", DEFAULT_ALMOST_MIN);
-  S.green    = prefs.getInt("green", DEFAULT_GREEN_MIN);
-  S.ring     = prefs.getInt("ring", DEFAULT_RING_MIN);
-  S.nap      = prefs.getInt("nap", DEFAULT_NAP_MIN);
-  S.nightLvl = prefs.getInt("nightLvl", DEFAULT_NIGHT_LEVEL);
-  S.wakeLvl  = prefs.getInt("wakeLvl", DEFAULT_WAKE_LEVEL);
-  S.ssid     = prefs.getString("ssid", "");
-  S.pass     = prefs.getString("pass", "");
-  S.tz       = prefs.getString("tz", DEFAULT_TZ);
+  S.wakeWd = prefs.getInt("wakeWd", S.wakeWd);
+  S.wakeWe = prefs.getInt("wakeWe", S.wakeWe);
+  S.bed = prefs.getInt("bed", S.bed);
+  S.almost = prefs.getInt("almost", S.almost);
+  S.green = prefs.getInt("green", S.green);
+  S.ring = prefs.getInt("ring", S.ring);
+  S.nap = prefs.getInt("nap", S.nap);
+  S.nightLvl = prefs.getInt("nightLvl", S.nightLvl);
+  S.wakeLvl = prefs.getInt("wakeLvl", S.wakeLvl);
+  wifiSsid = prefs.getString("ssid", "");
+  wifiPass = prefs.getString("pass", "");
+  tzString = prefs.getString("tz", DEFAULT_TZ);
   prefs.end();
+  S.sanitize();
 }
 
 void saveSettings() {
+  S.sanitize();
   prefs.begin("oktowake", false);
   prefs.putInt("wakeWd", S.wakeWd);
   prefs.putInt("wakeWe", S.wakeWe);
@@ -92,61 +90,95 @@ void saveSettings() {
   prefs.putInt("nap", S.nap);
   prefs.putInt("nightLvl", S.nightLvl);
   prefs.putInt("wakeLvl", S.wakeLvl);
-  prefs.putString("ssid", S.ssid);
-  prefs.putString("pass", S.pass);
-  prefs.putString("tz", S.tz);
+  prefs.putString("ssid", wifiSsid);
+  prefs.putString("pass", wifiPass);
+  prefs.putString("tz", tzString);
   prefs.end();
 }
 
-// ---- Hardware objects -------------------------------------------------------
+// ---- Hardware ------------------------------------------------------------------
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
 Arduino_OLED *panel = nullptr;
-Arduino_Canvas *cv = nullptr;     // full-screen frame buffer in PSRAM, flushed in one go
+Arduino_Canvas *gfxCanvas = nullptr;
 int boardVersion = 1;
 
 std::shared_ptr<Arduino_IIC_DriveBus> iicBus = std::make_shared<Arduino_HWIIC>(IIC_SDA, IIC_SCL, &Wire);
-std::unique_ptr<Arduino_IIC> touch;
-volatile bool touchIrq = false;
-void touchISR(void) { touchIrq = true; }
+std::unique_ptr<Arduino_IIC> touchChip;
+void touchISR(void) {}
 
 SensorPCF85063 rtc;
 SensorQMI8658 imu;
 bool rtcOk = false, imuOk = false, touchOk = false;
 
+// okw::Canvas over Arduino_GFX's frame buffer
+class GfxCanvas : public okw::Canvas {
+ public:
+  void fillScreen(uint16_t c) override { gfxCanvas->fillScreen(c); }
+  void fillRect(int x, int y, int w, int h, uint16_t c) override { gfxCanvas->fillRect(x, y, w, h, c); }
+  void fillCircle(int x, int y, int r, uint16_t c) override { gfxCanvas->fillCircle(x, y, r, c); }
+  void fillRoundRect(int x, int y, int w, int h, int r, uint16_t c) override { gfxCanvas->fillRoundRect(x, y, w, h, r, c); }
+  void drawRoundRect(int x, int y, int w, int h, int r, uint16_t c) override { gfxCanvas->drawRoundRect(x, y, w, h, r, c); }
+  void fillTriangle(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t c) override {
+    gfxCanvas->fillTriangle(x0, y0, x1, y1, x2, y2, c);
+  }
+  void drawText(int x, int y, int size, uint16_t c, const char *s) override {
+    gfxCanvas->setTextSize(size);
+    gfxCanvas->setTextColor(c);
+    gfxCanvas->setCursor(x, y);
+    gfxCanvas->print(s);
+  }
+};
+
+class GfxPanel : public okw::PanelOps {
+ public:
+  void flush() override { gfxCanvas->flush(); }
+  void setBrightness(uint8_t b) override { panel->setBrightness(b); }
+  void setPower(bool on) override { if (on) panel->displayOn(); else panel->displayOff(); }
+};
+
+GfxCanvas canvasAdapter;
+GfxPanel panelAdapter;
+okw::Presenter presenter(canvasAdapter, panelAdapter);
+okw::App app(S);
+okw::MotionDetector motion;
+okw::TouchTracker touchTracker;
+okw::NetPolicy netPolicy;
+
 WebServer server(80);
 DNSServer dns;
+bool apOn = false;
 
-// ---- Small helpers -----------------------------------------------------------
+// ---- Small helpers ----------------------------------------------------------------
 static bool i2cPing(uint8_t addr) {
   Wire.beginTransmission(addr);
   return Wire.endTransmission() == 0;
 }
-static uint8_t i2cRead(uint8_t addr, uint8_t reg) {
-  Wire.beginTransmission(addr); Wire.write(reg); Wire.endTransmission(false);
-  Wire.requestFrom(addr, (uint8_t)1);
-  return Wire.available() ? Wire.read() : 0xFF;
+static int i2cRead(uint8_t addr, uint8_t reg) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom(addr, (uint8_t)1) != 1) return -1;
+  return Wire.read();
 }
 static void i2cWrite(uint8_t addr, uint8_t reg, uint8_t v) {
-  Wire.beginTransmission(addr); Wire.write(reg); Wire.write(v); Wire.endTransmission();
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(v);
+  Wire.endTransmission();
 }
 
-// The TCA9554 expander's pins 0-2 hold the display/touch in reset. Waveshare's
-// examples pulse them low then high before starting the display and touch.
+// TCA9554 pins 0-2 hold display/touch in reset; Waveshare's examples pulse them.
 void expanderResetPulse() {
-  uint8_t cfg = i2cRead(TCA9554_ADDR, 0x03);
-  uint8_t out = i2cRead(TCA9554_ADDR, 0x01);
-  if (cfg == 0xFF && out == 0xFF && !i2cPing(TCA9554_ADDR)) {
-    Serial.println("TCA9554 expander not found");
-    return;
-  }
-  i2cWrite(TCA9554_ADDR, 0x03, cfg & ~0x07);   // pins 0-2 as outputs
-  i2cWrite(TCA9554_ADDR, 0x01, out & ~0x07);   // low
+  int cfg = i2cRead(TCA9554_ADDR, 0x03), out = i2cRead(TCA9554_ADDR, 0x01);
+  if (cfg < 0 || out < 0) { Serial.println("[boot] TCA9554 expander not found"); return; }
+  i2cWrite(TCA9554_ADDR, 0x03, cfg & ~0x07);
+  i2cWrite(TCA9554_ADDR, 0x01, out & ~0x07);
   delay(20);
-  i2cWrite(TCA9554_ADDR, 0x01, out | 0x07);    // high
+  i2cWrite(TCA9554_ADDR, 0x01, out | 0x07);
   delay(50);
 }
 
-static int daysFromCivil(int y, unsigned m, unsigned d) {   // days since 1970-01-01
+static int daysFromCivil(int y, unsigned m, unsigned d) {
   y -= m <= 2;
   const int era = (y >= 0 ? y : y - 399) / 400;
   const unsigned yoe = (unsigned)(y - era * 400);
@@ -155,564 +187,195 @@ static int daysFromCivil(int y, unsigned m, unsigned d) {   // days since 1970-0
   return era * 146097 + (int)doe - 719468;
 }
 
-static bool timeValid() { return time(nullptr) > 1735689600; }  // after 2025-01-01
+static bool realTimeValid() { return time(nullptr) > 1735689600; }   // after 2025-01-01
 
-static String hhmm(int minutes, bool ampm = true) {
-  minutes = ((minutes % 1440) + 1440) % 1440;
-  int h = minutes / 60, m = minutes % 60;
-  char buf[12];
-  if (ampm) {
-    int h12 = h % 12; if (h12 == 0) h12 = 12;
-    snprintf(buf, sizeof buf, "%d:%02d %s", h12, m, h < 12 ? "AM" : "PM");
-  } else {
-    snprintf(buf, sizeof buf, "%02d:%02d", h, m);
-  }
-  return String(buf);
+// ---- Demo: plays a whole day on the real screen in two minutes -------------------
+bool demoOn = false;
+uint32_t demoStartMs = 0;
+time_t demoT0 = 0;
+const uint32_t DEMO_MS = 120000;      // 2 minutes
+const time_t DEMO_SPAN = 24 * 3600;   // covers 24 hours, from 6 PM
+
+time_t appNow() {
+  if (demoOn) return demoT0 + (time_t)((uint64_t)(millis() - demoStartMs) * DEMO_SPAN / DEMO_MS);
+  return time(nullptr);
 }
 
-static int parseHHMM(const String &v, int fallback) {
-  int c = v.indexOf(':');
-  if (c < 1) return fallback;
-  int h = v.substring(0, c).toInt(), m = v.substring(c + 1).toInt();
-  if (h < 0 || h > 23 || m < 0 || m > 59) return fallback;
-  return h * 60 + m;
+void startDemo() {
+  time_t t = realTimeValid() ? time(nullptr) : 1766300000;   // any valid date if no time yet
+  demoT0 = okw::localTimeOnDay(t, 0, 18 * 60);
+  demoStartMs = millis();
+  demoOn = true;
+  app.setTimeValid(true);
+  Serial.println("[demo] playing 24 h in 2 min");
 }
 
-// ---- Time: RTC <-> system clock <-> NTP --------------------------------------
+// ---- Time: RTC <-> system clock <-> NTP ----------------------------------------------
 volatile bool ntpJustSynced = false;
-bool ntpEverSynced = false;
-void onNtpSync(struct timeval *tv) { ntpJustSynced = true; }
+bool ntpEverSynced = false, sntpStarted = false;
+void onNtpSync(struct timeval *) { ntpJustSynced = true; }
 
 void rtcToSystem() {
   if (!rtcOk) return;
-  if (!rtc.isClockIntegrityGuaranteed()) { Serial.println("RTC lost power; waiting for Wi-Fi time"); return; }
-  RTC_DateTime dt = rtc.getDateTime();          // the RTC holds UTC
+  if (!rtc.isClockIntegrityGuaranteed()) { Serial.println("[time] RTC lost power; waiting for Wi-Fi time"); return; }
+  RTC_DateTime dt = rtc.getDateTime();   // the RTC holds UTC
   if (dt.getYear() < 2025) return;
-  time_t t = (time_t)daysFromCivil(dt.getYear(), dt.getMonth(), dt.getDay()) * 86400 +
-             dt.getHour() * 3600 + dt.getMinute() * 60 + dt.getSecond();
-  struct timeval tv = { t, 0 };
+  time_t t = (time_t)daysFromCivil(dt.getYear(), dt.getMonth(), dt.getDay()) * 86400 + dt.getHour() * 3600 +
+             dt.getMinute() * 60 + dt.getSecond();
+  struct timeval tv = {t, 0};
   settimeofday(&tv, nullptr);
-  Serial.printf("Time from RTC: %ld\n", (long)t);
+  Serial.printf("[time] from RTC: %ld\n", (long)t);
 }
 
 void systemToRtc() {
-  if (!rtcOk || !timeValid()) return;
+  if (!rtcOk || !realTimeValid()) return;
   time_t t = time(nullptr);
-  struct tm u; gmtime_r(&t, &u);
+  struct tm u;
+  gmtime_r(&t, &u);
   rtc.setDateTime(RTC_DateTime(u));
-  Serial.println("RTC updated");
+  Serial.println("[time] RTC updated");
 }
 
 void applyTimezone() {
-  setenv("TZ", S.tz.c_str(), 1);
+  setenv("TZ", tzString.c_str(), 1);
   tzset();
 }
 
-// ---- Schedule ------------------------------------------------------------------
+// ---- Logging: why did the screen change? ----------------------------------------------
+okw::Screen lastLoggedScreen = okw::Screen::Scene;
+okw::Scene lastLoggedScene = okw::Scene::Setup;
+uint32_t tapCount = 0, longCount = 0, pickupCount = 0;
 
-time_t napStart = 0, napEnd = 0;      // 0 = no nap
-Scene previewScene = SC_DARK;
-uint32_t previewUntil = 0;
-
-static bool isWeekend(int wday) { return wday == 0 || wday == 6; }
-static int wakeFor(int wday) { return isWeekend(wday) ? S.wakeWe : S.wakeWd; }
-
-// What to show right now, plus the ring fraction (0..1, or <0 for no ring).
-Scene currentScene(float &ring) {
-  ring = -1;
-  if (previewUntil && (int32_t)(previewUntil - millis()) > 0) {
-    if (previewScene != SC_WAKE) ring = 0.6f;
-    return previewScene;
-  }
-  if (!timeValid()) return SC_SETUP;
-
-  time_t now = time(nullptr);
-  if (napEnd) {
-    if (now < napEnd) {
-      ring = (float)(napEnd - now) / (float)max<time_t>(1, napEnd - napStart);
-      return SC_NIGHT;
-    }
-    if (now < napEnd + NAP_GREEN_MIN * 60) return SC_WAKE;
-    napStart = napEnd = 0;
-  }
-
-  struct tm lt; localtime_r(&now, &lt);
-  float t = lt.tm_hour * 60 + lt.tm_min + lt.tm_sec / 60.0f;
-  int W = wakeFor(lt.tm_wday);
-
-  // minutes until the next green
-  float remaining;
-  if (t < W) remaining = W - t;
-  else remaining = (1440 - t) + wakeFor((lt.tm_wday + 1) % 7);
-  if (S.ring > 0 && remaining <= S.ring) ring = remaining / S.ring;
-
-  if (t >= W - S.almost && t < W) return SC_ALMOST;
-  if (t >= W && t < W + S.green) return SC_WAKE;
-  if (t >= S.bed || t < W - S.almost) {
-    // between the end of green and bedtime it is daytime
-    if (t >= W + S.green && t < S.bed) return SC_DARK;
-    return SC_NIGHT;
-  }
-  return SC_DARK;
-}
-
-static const uint8_t NIGHT_BRI[10] = {1, 2, 3, 5, 8, 12, 18, 26, 38, 55};
-static const uint8_t WAKE_BRI[10]  = {10, 18, 28, 40, 55, 75, 100, 130, 170, 220};
-static uint8_t nightBri() { return NIGHT_BRI[constrain(S.nightLvl, 1, 10) - 1]; }
-static uint8_t wakeBri()  { return WAKE_BRI[constrain(S.wakeLvl, 1, 10) - 1]; }
-
-// ---- Drawing ---------------------------------------------------------------------
-static uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return cv->color565(r, g, b); }
-static uint16_t rgbScaled(uint8_t r, uint8_t g, uint8_t b, float k) {
-  return cv->color565((uint8_t)(r * k), (uint8_t)(g * k), (uint8_t)(b * k));
-}
-
-const uint8_t MOON[3]  = {255, 70, 0};    // red-amber: easy on sleep
-const uint8_t SUNUP[3] = {255, 190, 0};   // yellow
-const uint8_t GO[3]    = {0, 220, 80};    // green
-
-int dx = 0, dy = 0;   // burn-in drift offset
-
-void updateDrift() {
-  uint32_t k = millis() / DRIFT_STEP_MS;
-  dx = (int)lroundf(DRIFT_PX * sinf(k * 0.37f));
-  dy = (int)lroundf(DRIFT_PX * sinf(k * 0.23f + 1.0f));
-}
-
-// Ring segment from 12 o'clock, clockwise, drawn as small quads so the
-// result doesn't depend on arc-drawing edge cases.
-void ringSweep(int cx, int cy, int r1, int r2, float degrees, uint16_t col) {
-  const float stepDeg = 2.0f;
-  for (float a = 0; a < degrees; a += stepDeg) {
-    float b = min(degrees, a + stepDeg + 0.5f);              // slight overlap, no gaps
-    float ra = (a - 90.0f) * (float)DEG_TO_RAD, rb = (b - 90.0f) * (float)DEG_TO_RAD;
-    int x1 = cx + (int)lroundf(r1 * cosf(ra)), y1 = cy + (int)lroundf(r1 * sinf(ra));
-    int x2 = cx + (int)lroundf(r1 * cosf(rb)), y2 = cy + (int)lroundf(r1 * sinf(rb));
-    int x3 = cx + (int)lroundf(r2 * cosf(rb)), y3 = cy + (int)lroundf(r2 * sinf(rb));
-    int x4 = cx + (int)lroundf(r2 * cosf(ra)), y4 = cy + (int)lroundf(r2 * sinf(ra));
-    cv->fillTriangle(x1, y1, x2, y2, x3, y3, col);
-    cv->fillTriangle(x1, y1, x3, y3, x4, y4, col);
+void logChanges(const okw::Frame &f) {
+  if (f.screen != lastLoggedScreen || f.scene != lastLoggedScene) {
+    const char *scr = f.screen == okw::Screen::Clock ? "clock" : f.screen == okw::Screen::Edit ? "edit" : "scene";
+    Serial.printf("[screen] %s / %s, brightness %u (last trigger: %s)\n", scr, okw::sceneName(f.scene), f.brightness,
+                  app.lastReason);
+    lastLoggedScreen = f.screen;
+    lastLoggedScene = f.scene;
   }
 }
 
-void drawRing(int cx, int cy, float frac, const uint8_t c[3]) {
-  if (frac < 0) return;
-  frac = constrain(frac, 0.0f, 1.0f);
-  const int r1 = 160, r2 = 148;
-  ringSweep(cx, cy, r1, r2, 360.0f, rgbScaled(c[0], c[1], c[2], 0.10f));    // faint track
-  if (frac > 0.003f) ringSweep(cx, cy, r1, r2, 360.0f * frac, rgb(c[0], c[1], c[2]));
-}
+// ---- Sensors -------------------------------------------------------------------------------
+uint32_t lastTouchPoll = 0, lastImu = 0;
+float ax = 0, ay = 0, az = 0;
+float jitter = 0, prevAx = 0, prevAy = 0, prevAz = 0;   // running sensor-jitter estimate (g)
 
-void drawMoon(int cx, int cy) {
-  const int R = 92;
-  cv->fillCircle(cx, cy, R, rgb(MOON[0], MOON[1], MOON[2]));
-  cv->fillCircle(cx + 42, cy - 30, R - 8, RGB565_BLACK);         // cut out a crescent
-  // a few small stars
-  const int st[4][2] = {{-118, -60}, {112, 45}, {-55, 118}, {60, -120}};
-  for (auto &p : st) cv->fillCircle(cx + p[0], cy + p[1], 3, rgbScaled(MOON[0], MOON[1], MOON[2], 0.5f));
-}
-
-void drawRisingSun(int cx, int cy) {
-  const int R = 88, horizon = cy + 40;
-  cv->fillCircle(cx, horizon, R, rgb(SUNUP[0], SUNUP[1], SUNUP[2]));
-  cv->fillRect(0, horizon + 1, LCD_W, R + 2, RGB565_BLACK);
-  cv->fillRect(cx - 130, horizon + 6, 260, 5, rgbScaled(SUNUP[0], SUNUP[1], SUNUP[2], 0.4f));
-}
-
-void drawSun(int cx, int cy) {
-  const int R = 92;
-  for (int i = 3; i >= 1; i--)
-    cv->fillCircle(cx, cy, R + i * 9, rgbScaled(GO[0], GO[1], GO[2], 0.08f * (4 - i)));
-  cv->fillCircle(cx, cy, R, rgb(GO[0], GO[1], GO[2]));
-  for (int i = 0; i < 12; i++) {
-    float a = i * (float)M_PI / 6.0f;
-    cv->fillCircle(cx + (int)(135 * cosf(a)), cy + (int)(135 * sinf(a)), 7, rgb(GO[0], GO[1], GO[2]));
-  }
-}
-
-// Seven-segment style digits: clean at any size, no font files needed.
-//  a: top, b: top right, c: bottom right, d: bottom, e: bottom left, f: top left, g: middle
-static const uint8_t SEG[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
-const int DW = 58, DH = 108, DT = 13;
-
-void drawDigit(int x, int y, int n, uint16_t c) {
-  uint8_t s = SEG[n];
-  int h2 = DH / 2;
-  if (s & 0x01) cv->fillRoundRect(x + 4, y, DW - 8, DT, DT / 2, c);
-  if (s & 0x02) cv->fillRoundRect(x + DW - DT, y + 4, DT, h2 - 6, DT / 2, c);
-  if (s & 0x04) cv->fillRoundRect(x + DW - DT, y + h2 + 2, DT, h2 - 6, DT / 2, c);
-  if (s & 0x08) cv->fillRoundRect(x + 4, y + DH - DT, DW - 8, DT, DT / 2, c);
-  if (s & 0x10) cv->fillRoundRect(x, y + h2 + 2, DT, h2 - 6, DT / 2, c);
-  if (s & 0x20) cv->fillRoundRect(x, y + 4, DT, h2 - 6, DT / 2, c);
-  if (s & 0x40) cv->fillRoundRect(x + 4, y + h2 - DT / 2, DW - 8, DT, DT / 2, c);
-}
-
-void drawClock(int cx, int cy, int minutesOfDay, uint16_t c) {
-  int h = (minutesOfDay / 60) % 12; if (h == 0) h = 12;
-  int m = minutesOfDay % 60;
-  int gap = 14, colon = 22;
-  int nd = h >= 10 ? 4 : 3;
-  int total = nd * DW + (nd - 1) * gap + colon;
-  int x = cx - total / 2, y = cy - DH / 2;
-  if (h >= 10) { drawDigit(x, y, h / 10, c); x += DW + gap; }
-  drawDigit(x, y, h % 10, c); x += DW + gap / 2;
-  cv->fillCircle(x + colon / 2, y + DH / 3, 6, c);
-  cv->fillCircle(x + colon / 2, y + 2 * DH / 3, 6, c);
-  x += colon + gap / 2;
-  drawDigit(x, y, m / 10, c); x += DW + gap;
-  drawDigit(x, y, m % 10, c);
-}
-
-void textCentered(const String &s, int cx, int y, uint8_t size, uint16_t c) {
-  cv->setTextSize(size);
-  cv->setTextColor(c);
-  int w = s.length() * 6 * size;
-  cv->setCursor(cx - w / 2, y);
-  cv->print(s);
-}
-
-// ---- Screens ---------------------------------------------------------------------
-UiMode ui = UI_SCENE;
-uint32_t uiUntil = 0;          // when the clock / edit screen goes away
-uint32_t motionCooldownUntil = 0;
-
-// tap targets on the clock screen during the day (nap buttons)
-Btn napBtns[3];
-// tap targets on the edit screen
-Btn editBtns[5];   // wd-, wd+, we-, we+, done
-
-uint8_t targetBri = 0, curBri = 0;
-bool panelOn = true;
-Scene lastScene = SC_SETUP;
-bool apOn = false;
-
-void renderScene(Scene sc, float ring) {
-  int cx = LCD_W / 2 + dx, cy = LCD_H / 2 + dy;
-  cv->fillScreen(RGB565_BLACK);
-  switch (sc) {
-    case SC_NIGHT:  drawRing(cx, cy, ring, MOON);  drawMoon(cx, cy);      targetBri = nightBri(); break;
-    case SC_ALMOST: drawRisingSun(cx, cy); drawRing(cx, cy, ring, SUNUP); targetBri = min(255, nightBri() * 2 + 2); break;
-    case SC_WAKE:   drawSun(cx, cy);                                      targetBri = wakeBri(); break;
-    case SC_SETUP: {
-      uint16_t c = rgb(150, 150, 150);
-      if (apOn) {
-        textCentered("Set me up", cx, cy - 110, 3, c);
-        textCentered("Join Wi-Fi:", cx, cy - 50, 2, c);
-        textCentered(SETUP_AP_NAME, cx, cy - 20, 2, rgb(255, 255, 255));
-        textCentered(String("password ") + SETUP_AP_PASS, cx, cy + 10, 2, c);
-        textCentered("then open", cx, cy + 50, 2, c);
-        textCentered("192.168.4.1", cx, cy + 80, 2, rgb(255, 255, 255));
-      } else {
-        textCentered("Getting the time...", cx, cy - 8, 2, c);
-      }
-      targetBri = 15;
-      break;
-    }
-    default: targetBri = 0; break;
-  }
-}
-
-void renderClock(Scene sc) {
-  int cx = LCD_W / 2 + dx, cy = LCD_H / 2 + dy;
-  cv->fillScreen(RGB565_BLACK);
-  time_t now = time(nullptr);
-  struct tm lt; localtime_r(&now, &lt);
-  int mins = lt.tm_hour * 60 + lt.tm_min;
-  uint16_t c, c2;
-  bool night = (sc == SC_NIGHT || sc == SC_ALMOST);
-  if (night)              { c = rgb(MOON[0], MOON[1], MOON[2]); c2 = rgbScaled(MOON[0], MOON[1], MOON[2], 0.6f); targetBri = nightBri() + 1; }
-  else if (sc == SC_WAKE) { c = rgb(GO[0], GO[1], GO[2]);       c2 = rgbScaled(GO[0], GO[1], GO[2], 0.6f);       targetBri = wakeBri(); }
-  else                    { c = rgb(230, 230, 230);             c2 = rgb(140, 140, 140);                         targetBri = 80; }
-
-  drawClock(cx, cy - 60, mins, c);
-
-  if (napEnd && now < napEnd) {
-    struct tm e; localtime_r(&napEnd, &e);
-    textCentered("nap ends " + hhmm(e.tm_hour * 60 + e.tm_min), cx, cy + 30, 3, c2);
-  } else {
-    int W = wakeFor(lt.tm_wday);
-    int nextW = (mins < W + S.green) ? W : wakeFor((lt.tm_wday + 1) % 7);
-    textCentered("green at " + hhmm(nextW), cx, cy + 30, 3, c2);
-  }
-
-  // During the day, offer nap buttons
-  if (sc == SC_DARK && timeValid()) {
-    const int vals[3] = {60, 90, 120};
-    const char *labels[3] = {"1h", "1.5h", "2h"};
-    textCentered("start a nap", cx, cy + 90, 2, c2);
-    for (int i = 0; i < 3; i++) {
-      Btn &b = napBtns[i];
-      b.w = 96; b.h = 64; b.x = cx - 160 + i * 112; b.y = cy + 120; b.value = vals[i];
-      cv->drawRoundRect(b.x, b.y, b.w, b.h, 14, c2);
-      textCentered(labels[i], b.x + b.w / 2, b.y + 22, 3, c);
-    }
-  } else {
-    for (auto &b : napBtns) b.w = 0;
-  }
-}
-
-void renderEdit(Scene sc) {
-  cv->fillScreen(RGB565_BLACK);
-  uint16_t c = rgb(220, 220, 220), c2 = rgb(130, 130, 130);
-  textCentered("Wake time", LCD_W / 2, 30, 3, c);
-  const char *rows[2] = {"Mon - Fri", "Sat - Sun"};
-  int vals[2] = {S.wakeWd, S.wakeWe};
-  for (int r = 0; r < 2; r++) {
-    int y = 100 + r * 130;
-    cv->setTextSize(2); cv->setTextColor(c2); cv->setCursor(20, y); cv->print(rows[r]);
-    cv->setTextSize(4); cv->setTextColor(c);  cv->setCursor(20, y + 34); cv->print(hhmm(vals[r]));
-    Btn &mi = editBtns[r * 2], &pl = editBtns[r * 2 + 1];
-    mi = {196, y + 10, 72, 72, -15};
-    pl = {282, y + 10, 72, 72, +15};
-    cv->drawRoundRect(mi.x, mi.y, mi.w, mi.h, 14, c2);
-    cv->drawRoundRect(pl.x, pl.y, pl.w, pl.h, 14, c2);
-    textCentered("-", mi.x + mi.w / 2, mi.y + 22, 4, c);
-    textCentered("+", pl.x + pl.w / 2, pl.y + 22, 4, c);
-  }
-  Btn &d = editBtns[4];
-  d = {84, 370, 200, 60, 0};
-  cv->drawRoundRect(d.x, d.y, d.w, d.h, 14, c2);
-  textCentered("Done", d.x + d.w / 2, d.y + 20, 3, c);
-  targetBri = (sc == SC_NIGHT || sc == SC_ALMOST) ? 30 : 90;
-}
-
-bool needRedraw = true;
-uint32_t lastRedraw = 0;
-int lastMinute = -1;
-uint32_t lastDriftK = 0xFFFFFFFF;
-
-void render() {
-  float ring;
-  Scene sc = currentScene(ring);
-  if (ui == UI_EDIT)       renderEdit(sc);
-  else if (ui == UI_CLOCK) renderClock(sc);
-  else                     renderScene(sc, ring);
-
-  if (targetBri == 0) return;   // going dark: keep the old picture while it fades out
-  if (!panelOn) { panel->displayOn(); panelOn = true; }
-  cv->flush();
-}
-
-// Brightness eases toward the target so changes are gentle, not a flash.
-uint32_t lastFade = 0;
-void fadeStep() {
-  if (millis() - lastFade < 12) return;
-  lastFade = millis();
-  if (curBri == targetBri) return;
-  if (curBri < targetBri) curBri++; else curBri--;
-  panel->setBrightness(curBri);
-  if (curBri == 0 && targetBri == 0 && panelOn) {
-    cv->fillScreen(RGB565_BLACK); cv->flush();
-    panel->displayOff();
-    panelOn = false;
-  }
-}
-
-// ---- Touch -------------------------------------------------------------------------
-bool pressing = false, longFired = false;
-uint32_t pressStart = 0, lastSeen = 0, lastTouchPoll = 0;
-int pressX = 0, pressY = 0;
-
-static bool hit(const Btn &b, int x, int y) {
-  return b.w > 0 && x >= b.x - 8 && x <= b.x + b.w + 8 && y >= b.y - 8 && y <= b.y + b.h + 8;
-}
-
-void showClock() {
-  ui = UI_CLOCK;
-  uiUntil = millis() + CLOCK_SHOW_MS;
-  needRedraw = true;
-}
-
-void startNap(int minutes) {
-  if (!timeValid()) return;
-  napStart = time(nullptr);
-  napEnd = napStart + minutes * 60;
-  ui = UI_SCENE;
-  needRedraw = true;
-  Serial.printf("Nap started: %d min\n", minutes);
-}
-
-void onTap(int x, int y) {
-  if (ui == UI_EDIT) {
-    uiUntil = millis() + 20000;
-    for (int i = 0; i < 5; i++) {
-      if (!hit(editBtns[i], x, y)) continue;
-      if (i == 4) { saveSettings(); ui = UI_SCENE; }
-      else {
-        int &v = (i < 2) ? S.wakeWd : S.wakeWe;
-        v = ((v + editBtns[i].value) % 1440 + 1440) % 1440;
-      }
-      needRedraw = true;
-      return;
-    }
-    return;
-  }
-  if (ui == UI_CLOCK) {
-    for (auto &b : napBtns) if (hit(b, x, y)) { startNap(b.value); return; }
-  }
-  showClock();
-}
-
-void onLongPress() {
-  if (napEnd && time(nullptr) < napEnd + NAP_GREEN_MIN * 60) {   // long press ends a nap
-    napStart = napEnd = 0;
-    showClock();
-    Serial.println("Nap cancelled");
-    return;
-  }
-  ui = UI_EDIT;
-  uiUntil = millis() + 20000;
-  needRedraw = true;
-}
-
-void pollTouch() {
-  if (!touchOk) return;
-  uint32_t now = millis();
-  if (now - lastTouchPoll < 30) return;
-  lastTouchPoll = now;
-  touchIrq = false;   // Waveshare's examples poll both touch chips directly, so we do too
-
-  int fingers = (int)touch->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER);
+void pollTouch(uint32_t ms) {
+  if (!touchOk || ms - lastTouchPoll < 25) return;
+  lastTouchPoll = ms;
+  int fingers = (int)touchChip->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER);
+  int x = -1, y = -1;
   if (fingers > 0) {
-    int x = (int)touch->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_X);
-    int y = (int)touch->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_Y);
-    if (!pressing) { pressing = true; longFired = false; pressStart = now; pressX = x; pressY = y; }
-    lastSeen = now;
-    if (!longFired && now - pressStart >= LONG_PRESS_MS) { longFired = true; onLongPress(); }
-  } else if (pressing && now - lastSeen > 150) {
-    pressing = false;
-    if (!longFired && lastSeen - pressStart < 1000) onTap(pressX, pressY);
+    x = (int)touchChip->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_X);
+    y = (int)touchChip->IIC_Read_Device_Value(Arduino_IIC_Touch::Value_Information::TOUCH_COORDINATE_Y);
+  }
+  auto ev = touchTracker.feed(fingers, x, y, ms);
+  if (ev == okw::TouchTracker::Event::Tap) {
+    tapCount++;
+    Serial.printf("[touch] tap at %d,%d\n", touchTracker.x(), touchTracker.y());
+    app.tap(touchTracker.x(), touchTracker.y(), ms, appNow());
+  } else if (ev == okw::TouchTracker::Event::LongPress) {
+    longCount++;
+    Serial.println("[touch] long press");
+    app.longPress(ms, appNow());
   }
 }
 
-// ---- Motion: "picked up" detection ----------------------------------------------
-// Picking the board up tilts it; a bump on the nightstand doesn't. So the main
-// trigger is tilt away from the resting position, with a second trigger for a
-// sustained shake. A single short knock (one or two samples) is ignored.
-float fx = 0, fy = 0, fz = 1, bx = 0, by = 0, bz = 1, px = 0, py = 0, pz = 1;
-bool baseInit = false;
-uint8_t joltHist = 0;
-int stillCount = 0;
-uint32_t lastImu = 0;
-
-void pollMotion() {
-  if (!imuOk) return;
-  uint32_t now = millis();
-  if (now - lastImu < 50) return;   // 20 Hz
-  lastImu = now;
+void pollMotion(uint32_t ms) {
+  if (!imuOk || ms - lastImu < 50) return;   // 20 Hz
+  lastImu = ms;
   float x, y, z;
   if (!imu.getAccelerometer(x, y, z)) return;
-
-  fx += 0.3f * (x - fx); fy += 0.3f * (y - fy); fz += 0.3f * (z - fz);
-  if (!baseInit) { bx = fx; by = fy; bz = fz; px = x; py = y; pz = z; baseInit = true; return; }
-
-  // settled (barely changing for ~2 s) -> this is the new resting position
-  float step = sqrtf((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
-  px = x; py = y; pz = z;
-  stillCount = (step < 0.03f) ? stillCount + 1 : 0;
-  if (stillCount >= 40) { bx = fx; by = fy; bz = fz; stillCount = 40; }
-
-  float nf = sqrtf(fx * fx + fy * fy + fz * fz), nb = sqrtf(bx * bx + by * by + bz * bz);
-  float cosA = (fx * bx + fy * by + fz * bz) / max(1e-3f, nf * nb);
-  float tilt = acosf(constrain(cosA, -1.0f, 1.0f)) * 57.2958f;
-
-  float jolt = sqrtf((x - bx) * (x - bx) + (y - by) * (y - by) + (z - bz) * (z - bz));
-  joltHist = (uint8_t)((joltHist << 1) | (jolt > MOTION_JOLT_G ? 1 : 0)) & 0x3F;   // last 6 samples
-  int jolts = __builtin_popcount(joltHist);
-
-  bool moved = tilt > MOTION_TILT_DEG || jolts >= MOTION_JOLT_SAMPLES;
-  if (!moved || ui == UI_EDIT) return;
-  if (ui == UI_CLOCK) { uiUntil = millis() + CLOCK_SHOW_MS; return; }   // still in hand: keep showing
-  if ((int32_t)(motionCooldownUntil - now) > 0) return;
-  showClock();
+  ax = x; ay = y; az = z;
+  float d = fabsf(x - prevAx) + fabsf(y - prevAy) + fabsf(z - prevAz);
+  prevAx = x; prevAy = y; prevAz = z;
+  jitter += 0.02f * (d / 3.0f - jitter);
+  if (motion.feed(x, y, z, ms)) {
+    pickupCount++;
+    Serial.printf("[motion] picked up: tilt %.1f deg, jolts %d\n", motion.tilt(), motion.jolts());
+    app.pickedUp(ms);
+  } else if (motion.moving()) {
+    app.stillHandling(ms);
+  }
 }
 
-// ---- Wi-Fi, web page -------------------------------------------------------------
-uint32_t wifiStartMs = 0;
-bool mdnsOn = false, sntpStarted = false;
+// ---- Wi-Fi and web page ------------------------------------------------------------------------
+bool mdnsOn = false;
 
-void startAP() {
-  if (apOn) return;
-  WiFi.mode(S.ssid.length() ? WIFI_AP_STA : WIFI_AP);
-  WiFi.softAP(SETUP_AP_NAME, SETUP_AP_PASS);
-  dns.start(53, "*", WiFi.softAPIP());
-  apOn = true;
-  needRedraw = true;
-  Serial.printf("Setup hotspot on: %s\n", SETUP_AP_NAME);
-}
-
-void stopAP() {
-  if (!apOn) return;
-  dns.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA);
-  apOn = false;
-  needRedraw = true;
+void setAP(bool on) {
+  if (on == apOn) return;
+  if (on) {
+    WiFi.mode(wifiSsid.length() ? WIFI_AP_STA : WIFI_AP);
+    WiFi.softAP(SETUP_AP_NAME, SETUP_AP_PASS);
+    dns.start(53, "*", WiFi.softAPIP());
+    Serial.printf("[wifi] setup hotspot on: %s\n", SETUP_AP_NAME);
+  } else {
+    dns.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    Serial.println("[wifi] setup hotspot off");
+  }
+  apOn = on;
+  app.setApOn(on);
 }
 
 void startSTA() {
-  if (S.ssid.length() == 0) { startAP(); return; }
+  if (!wifiSsid.length()) return;
   WiFi.mode(apOn ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname(MDNS_NAME);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(S.ssid.c_str(), S.pass.c_str());
-  wifiStartMs = millis();
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
 }
 
-void startTimeSync() {
-  if (sntpStarted) return;
-  sntp_set_time_sync_notification_cb(onNtpSync);
-  configTzTime(S.tz.c_str(), "pool.ntp.org", "time.google.com", "time.nist.gov");
-  sntpStarted = true;
-}
-
-uint32_t connectedSince = 0, downSince = 0;
-void wifiTick() {
+bool wasConnected = false;
+void wifiTick(uint32_t ms) {
   bool up = WiFi.status() == WL_CONNECTED;
-  if (up) {
-    if (!connectedSince) {
-      connectedSince = millis();
-      Serial.printf("Wi-Fi up: %s\n", WiFi.localIP().toString().c_str());
-      if (!mdnsOn && MDNS.begin(MDNS_NAME)) { MDNS.addService("http", "tcp", 80); mdnsOn = true; }
-      startTimeSync();
+  if (up && !wasConnected) {
+    Serial.printf("[wifi] connected: %s\n", WiFi.localIP().toString().c_str());
+    if (!mdnsOn && MDNS.begin(MDNS_NAME)) { MDNS.addService("http", "tcp", 80); mdnsOn = true; }
+    if (!sntpStarted) {
+      sntp_set_time_sync_notification_cb(onNtpSync);
+      configTzTime(tzString.c_str(), "pool.ntp.org", "time.google.com", "time.nist.gov");
+      sntpStarted = true;
     }
-    if (apOn && millis() - connectedSince > 120000) stopAP();   // setup done
-    downSince = 0;
-  } else {
-    connectedSince = 0;
-    if (!downSince) downSince = millis();
-    // Wi-Fi gone for 3 minutes (or never came up): offer the setup hotspot so the
-    // network can be fixed. The clock keeps running meanwhile (RTC + system clock).
-    if (!apOn && S.ssid.length() && millis() - downSince > 180000) startAP();
   }
+  if (!up && wasConnected) Serial.println("[wifi] lost connection; clock keeps running");
+  wasConnected = up;
+  setAP(netPolicy.wantAP(wifiSsid.length() > 0, up, ms));
   if (ntpJustSynced) {
     ntpJustSynced = false;
     ntpEverSynced = true;
     systemToRtc();
-    needRedraw = true;
   }
 }
 
-String sceneName(Scene sc) {
-  switch (sc) {
-    case SC_NIGHT:  return napEnd ? "nap (moon)" : "moon (stay in bed)";
-    case SC_ALMOST: return "yellow (almost)";
-    case SC_WAKE:   return "green (ok to get up)";
-    case SC_SETUP:  return "waiting for time";
-    default:        return "dark (daytime)";
-  }
+static String htmlEscape(const String &s) {
+  String e = s;
+  e.replace("&", "&amp;");
+  e.replace("\"", "&quot;");
+  e.replace("<", "&lt;");
+  return e;
+}
+
+static String hhmm(int m, bool ampm) {
+  char b[16];
+  okw::formatHHMM(m, ampm, b, sizeof b);
+  return String(b);
 }
 
 void handleRoot() {
   String p = FPSTR(PAGE_HTML);
-  float ring;
-  Scene sc = currentScene(ring);
+  okw::SceneInfo si = app.sceneInfo(appNow());
   String now = "--:--";
-  if (timeValid()) { time_t t = time(nullptr); struct tm lt; localtime_r(&t, &lt); now = hhmm(lt.tm_hour * 60 + lt.tm_min); }
-  String esc = S.ssid; esc.replace("&", "&amp;"); esc.replace("\"", "&quot;"); esc.replace("<", "&lt;");
-  String tz = S.tz;    tz.replace("&", "&amp;");  tz.replace("\"", "&quot;");  tz.replace("<", "&lt;");
+  if (realTimeValid()) {
+    struct tm lt;
+    time_t rt = time(nullptr);
+    localtime_r(&rt, &lt);
+    now = hhmm(lt.tm_hour * 60 + lt.tm_min, true);
+  }
   p.replace("%NOW%", now);
-  p.replace("%STATE%", sceneName(sc));
+  p.replace("%STATE%", String(okw::sceneName(si.scene)) + (demoOn ? " (demo running)" : ""));
   p.replace("%WAKEWD%", hhmm(S.wakeWd, false));
   p.replace("%WAKEWE%", hhmm(S.wakeWe, false));
   p.replace("%BED%", hhmm(S.bed, false));
@@ -722,8 +385,8 @@ void handleRoot() {
   p.replace("%NAP%", String(S.nap));
   p.replace("%NIGHTLVL%", String(S.nightLvl));
   p.replace("%WAKELVL%", String(S.wakeLvl));
-  p.replace("%SSID%", esc);
-  p.replace("%TZ%", tz);
+  p.replace("%SSID%", htmlEscape(wifiSsid));
+  p.replace("%TZ%", htmlEscape(tzString));
   p.replace("%WIFI%", WiFi.status() == WL_CONNECTED ? "connected (" + WiFi.localIP().toString() + ")" : String("not connected"));
   server.send(200, "text/html", p);
 }
@@ -734,107 +397,123 @@ void redirectHome() {
 }
 
 void handleSave() {
-  S.wakeWd   = parseHHMM(server.arg("wakeWd"), S.wakeWd);
-  S.wakeWe   = parseHHMM(server.arg("wakeWe"), S.wakeWe);
-  S.bed      = parseHHMM(server.arg("bed"), S.bed);
-  if (server.hasArg("almost"))   S.almost   = constrain(server.arg("almost").toInt(), 0, 60);
-  if (server.hasArg("green"))    S.green    = constrain(server.arg("green").toInt(), 5, 240);
-  if (server.hasArg("ring"))     S.ring     = constrain(server.arg("ring").toInt(), 0, 240);
-  if (server.hasArg("nap"))      S.nap      = constrain(server.arg("nap").toInt(), 15, 240);
-  if (server.hasArg("nightLvl")) S.nightLvl = constrain(server.arg("nightLvl").toInt(), 1, 10);
-  if (server.hasArg("wakeLvl"))  S.wakeLvl  = constrain(server.arg("wakeLvl").toInt(), 1, 10);
-  if (server.hasArg("tz") && server.arg("tz").length() > 2) { S.tz = server.arg("tz"); applyTimezone(); }
+  S.wakeWd = okw::parseHHMM(server.arg("wakeWd").c_str(), S.wakeWd);
+  S.wakeWe = okw::parseHHMM(server.arg("wakeWe").c_str(), S.wakeWe);
+  S.bed = okw::parseHHMM(server.arg("bed").c_str(), S.bed);
+  if (server.hasArg("almost")) S.almost = server.arg("almost").toInt();
+  if (server.hasArg("green")) S.green = server.arg("green").toInt();
+  if (server.hasArg("ring")) S.ring = server.arg("ring").toInt();
+  if (server.hasArg("nap")) S.nap = server.arg("nap").toInt();
+  if (server.hasArg("nightLvl")) S.nightLvl = server.arg("nightLvl").toInt();
+  if (server.hasArg("wakeLvl")) S.wakeLvl = server.arg("wakeLvl").toInt();
+  S.sanitize();
+  if (server.hasArg("tz") && server.arg("tz").length() > 2) { tzString = server.arg("tz"); applyTimezone(); }
 
   bool wifiChanged = false;
-  String ssid = server.arg("ssid"); ssid.trim();
-  if (ssid.length() && ssid != S.ssid) { S.ssid = ssid; wifiChanged = true; }
-  if (server.arg("pass").length())     { S.pass = server.arg("pass"); wifiChanged = true; }
+  String ssid = server.arg("ssid");
+  ssid.trim();
+  if (ssid.length() && ssid != wifiSsid) { wifiSsid = ssid; wifiChanged = true; }
+  if (server.arg("pass").length()) { wifiPass = server.arg("pass"); wifiChanged = true; }
   saveSettings();
 
   // No internet time yet? Use the phone's clock from the page.
   long ep = server.arg("epoch").toInt();
   if (!ntpEverSynced && ep > 1735689600L) {
-    struct timeval tv = { (time_t)ep, 0 };
+    struct timeval tv = {(time_t)ep, 0};
     settimeofday(&tv, nullptr);
     systemToRtc();
   }
   redirectHome();
-  needRedraw = true;
   if (wifiChanged) { WiFi.disconnect(); delay(100); startSTA(); }
 }
 
 void handleAction() {
   String a = server.arg("do");
-  if (a == "nap") startNap(S.nap);
-  else if (a == "napoff") { napStart = napEnd = 0; }
-  else if (a.startsWith("pv_")) {
-    previewScene = a == "pv_night" ? SC_NIGHT : a == "pv_almost" ? SC_ALMOST : SC_WAKE;
-    previewUntil = millis() + 15000;
-    ui = UI_SCENE;
-  }
-  needRedraw = true;
+  uint32_t ms = millis();
+  if (a == "nap") app.startNap(S.nap, appNow());
+  else if (a == "napoff") app.endNap();
+  else if (a == "demo") startDemo();
+  else if (a == "pv_night") app.preview(okw::Scene::Night, ms);
+  else if (a == "pv_almost") app.preview(okw::Scene::Almost, ms);
+  else if (a == "pv_wake") app.preview(okw::Scene::Wake, ms);
   redirectHome();
 }
 
+// Live sensor readout for debugging on the real board: http://oktowake.local/status
 void handleStatus() {
-  float ring;
-  Scene sc = currentScene(ring);
-  String j = "{\"scene\":\"" + sceneName(sc) + "\",\"time_ok\":" + (timeValid() ? "true" : "false") +
-             ",\"epoch\":" + String((long)time(nullptr)) + ",\"board\":" + String(boardVersion) +
-             ",\"ring\":" + String(ring, 3) + "}";
+  okw::SceneInfo si = app.sceneInfo(appNow());
+  const okw::Frame &f = presenter.shown();
+  uint32_t ms = millis();
+  char j[1000];
+  snprintf(j, sizeof j,
+           "{\"board\":%d,\"touch_ok\":%s,\"rtc_ok\":%s,\"imu_ok\":%s,\"time_ok\":%s,\"epoch\":%ld,"
+           "\"scene\":\"%s\",\"screen\":%d,\"brightness\":%u,\"panel_on\":%s,\"ring\":%.3f,\"demo\":%s,"
+           "\"accel\":[%.3f,%.3f,%.3f],\"accel_jitter_g\":%.4f,\"tilt_deg\":%.1f,\"motion_armed\":%s,"
+           "\"pickups\":%lu,\"taps\":%lu,\"long_presses\":%lu,\"clock_shows\":%lu,\"ignored_events\":%lu,"
+           "\"motion_muted\":%s,\"touch_muted\":%s,\"last_trigger\":\"%s\",\"wifi\":%s,\"hotspot\":%s,\"free_heap\":%lu}",
+           boardVersion, touchOk ? "true" : "false", rtcOk ? "true" : "false", imuOk ? "true" : "false",
+           realTimeValid() ? "true" : "false", (long)time(nullptr), okw::sceneName(si.scene), (int)f.screen,
+           presenter.brightness(), presenter.powered() ? "true" : "false", si.ring, demoOn ? "true" : "false", ax, ay,
+           az, jitter, motion.tilt(), motion.armed() ? "true" : "false", (unsigned long)pickupCount,
+           (unsigned long)tapCount, (unsigned long)longCount, (unsigned long)app.clockShows,
+           (unsigned long)app.mutedEvents, app.muted(okw::Source::Motion, ms) ? "true" : "false",
+           app.muted(okw::Source::Touch, ms) ? "true" : "false", app.lastReason,
+           WiFi.status() == WL_CONNECTED ? "true" : "false", apOn ? "true" : "false", (unsigned long)ESP.getFreeHeap());
   server.send(200, "application/json", j);
 }
 
-// ---- Setup / loop ------------------------------------------------------------------
+// ---- Setup / loop ----------------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\nOk-to-wake starting");
+  Serial.println("\n[boot] Ok-to-wake starting");
   loadSettings();
   applyTimezone();
 
   Wire.begin(IIC_SDA, IIC_SCL);
   expanderResetPulse();
 
-  // Which board? The touch chip's address tells the two versions apart.
   boardVersion = BOARD_VERSION;
   if (boardVersion == 0) {
-    boardVersion = 1;
-    for (int i = 0; i < 10; i++) {
-      if (i2cPing(FT3168_ADDR)) { boardVersion = 1; break; }
-      if (i2cPing(CST820_ADDR)) { boardVersion = 2; break; }
-      delay(30);
+    for (int i = 0; i < 20 && !boardVersion; i++) {
+      if (i2cPing(FT3168_ADDR)) boardVersion = 1;
+      else if (i2cPing(CST820_ADDR)) boardVersion = 2;
+      else delay(25);
+    }
+    if (!boardVersion) {
+      boardVersion = 1;
+      Serial.println("[boot] touch chip not found; assuming original board (set BOARD_VERSION=2 if yours is V2)");
     }
   }
-  Serial.printf("Board version %d\n", boardVersion);
+  Serial.printf("[boot] board version %d\n", boardVersion);
 
   if (boardVersion == 2) {
-    panel = new Arduino_CO5300(bus, GFX_NOT_DEFINED, 0, LCD_W, LCD_H, 16, 0, 0, 0);
-    touch.reset(new Arduino_CST816x(iicBus, CST820_ADDR, DRIVEBUS_DEFAULT_VALUE, TP_INT, touchISR));
+    panel = new Arduino_CO5300(bus, GFX_NOT_DEFINED, 0, SCREEN_W, SCREEN_H, 16, 0, 0, 0);
+    touchChip.reset(new Arduino_CST816x(iicBus, CST820_ADDR, DRIVEBUS_DEFAULT_VALUE, TP_INT, touchISR));
   } else {
-    panel = new Arduino_SH8601(bus, GFX_NOT_DEFINED, 0, LCD_W, LCD_H);
-    touch.reset(new Arduino_FT3x68(iicBus, FT3168_ADDR, DRIVEBUS_DEFAULT_VALUE, TP_INT, touchISR));
+    panel = new Arduino_SH8601(bus, GFX_NOT_DEFINED, 0, SCREEN_W, SCREEN_H);
+    touchChip.reset(new Arduino_FT3x68(iicBus, FT3168_ADDR, DRIVEBUS_DEFAULT_VALUE, TP_INT, touchISR));
   }
 
-  cv = new Arduino_Canvas(LCD_W, LCD_H, panel);
-  if (!cv->begin()) Serial.println("Display start failed");
+  gfxCanvas = new Arduino_Canvas(SCREEN_W, SCREEN_H, panel);
+  if (!gfxCanvas->begin()) Serial.println("[boot] display start failed");
   panel->setBrightness(0);
-  cv->fillScreen(RGB565_BLACK);
-  cv->flush();
+  gfxCanvas->fillScreen(0);
+  gfxCanvas->flush();
 
-  for (int i = 0; i < 3 && !touchOk; i++) { touchOk = touch->begin(); if (!touchOk) delay(200); }
+  for (int i = 0; i < 3 && !touchOk; i++) { touchOk = touchChip->begin(); if (!touchOk) delay(200); }
   if (touchOk) {
     if (boardVersion == 2)
-      touch->IIC_Write_Device_State(Arduino_IIC_Touch::Device::TOUCH_DEVICE_INTERRUPT_MODE,
-                                    Arduino_IIC_Touch::Device_Mode::TOUCH_DEVICE_INTERRUPT_PERIODIC);
+      touchChip->IIC_Write_Device_State(Arduino_IIC_Touch::Device::TOUCH_DEVICE_INTERRUPT_MODE,
+                                        Arduino_IIC_Touch::Device_Mode::TOUCH_DEVICE_INTERRUPT_PERIODIC);
     else
-      touch->IIC_Write_Device_State(Arduino_IIC_Touch::Device::TOUCH_POWER_MODE,
-                                    Arduino_IIC_Touch::Device_Mode::TOUCH_POWER_MONITOR);
+      touchChip->IIC_Write_Device_State(Arduino_IIC_Touch::Device::TOUCH_POWER_MODE,
+                                        Arduino_IIC_Touch::Device_Mode::TOUCH_POWER_MONITOR);
   }
-  Serial.printf("Touch %s\n", touchOk ? "ok" : "not found");
+  Serial.printf("[boot] touch %s\n", touchOk ? "ok" : "NOT FOUND");
 
   rtcOk = rtc.begin(Wire, IIC_SDA, IIC_SCL);
-  Serial.printf("RTC %s\n", rtcOk ? "ok" : "not found");
+  Serial.printf("[boot] RTC %s\n", rtcOk ? "ok" : "NOT FOUND");
   rtcToSystem();
 
   imuOk = imu.begin(Wire, QMI_ADDR, IIC_SDA, IIC_SCL);
@@ -842,7 +521,7 @@ void setup() {
     imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_62_5Hz, SensorQMI8658::LPF_MODE_0);
     imu.enableAccelerometer();
   }
-  Serial.printf("IMU %s\n", imuOk ? "ok" : "not found");
+  Serial.printf("[boot] IMU %s\n", imuOk ? "ok" : "NOT FOUND");
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
@@ -851,42 +530,40 @@ void setup() {
   server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
   server.begin();
 
+  setAP(netPolicy.wantAP(wifiSsid.length() > 0, false, millis()));
   startSTA();
 }
 
+uint32_t lastHealthLog = 0;
+
 void loop() {
-  uint32_t now = millis();
+  uint32_t ms = millis();
   server.handleClient();
   if (apOn) dns.processNextRequest();
-  wifiTick();
-  pollTouch();
-  pollMotion();
+  wifiTick(ms);
 
-  if (ui != UI_SCENE && (int32_t)(uiUntil - now) <= 0) {
-    if (ui == UI_EDIT) saveSettings();
-    ui = UI_SCENE;
-    motionCooldownUntil = now + MOTION_COOLDOWN_MS;
-    needRedraw = true;
+  if (demoOn && ms - demoStartMs >= DEMO_MS) {
+    demoOn = false;
+    Serial.println("[demo] done");
   }
-  if (previewUntil && (int32_t)(previewUntil - now) <= 0) { previewUntil = 0; needRedraw = true; }
+  app.setTimeValid(demoOn || realTimeValid());
 
-  float ring;
-  Scene sc = currentScene(ring);
-  if (sc != lastScene) { lastScene = sc; needRedraw = true; }
+  pollTouch(ms);
+  pollMotion(ms);
+  time_t now = appNow();
+  app.update(ms, now);
+  if (app.takeSettingsChanged()) saveSettings();
 
-  uint32_t k = now / DRIFT_STEP_MS;
-  if (k != lastDriftK) { lastDriftK = k; updateDrift(); needRedraw = true; }
+  okw::Frame f = app.frame(ms, now);
+  logChanges(f);
+  presenter.tick(f, ms);
 
-  int minute = timeValid() ? (int)(time(nullptr) / 60) : -1;
-  if (minute != lastMinute) { lastMinute = minute; needRedraw = true; }   // ring and clock move each minute
-
-  if (needRedraw && now - lastRedraw > 200) {
-    needRedraw = false;
-    lastRedraw = now;
-    render();
+  // once a minute: one line of sensor health on the serial monitor
+  if (ms - lastHealthLog > 60000) {
+    lastHealthLog = ms;
+    Serial.printf("[health] accel %.2f,%.2f,%.2f jitter %.4f g tilt %.1f armed %d | taps %lu pickups %lu clock %lu\n",
+                  ax, ay, az, jitter, motion.tilt(), motion.armed(), (unsigned long)tapCount,
+                  (unsigned long)pickupCount, (unsigned long)app.clockShows);
   }
-  fadeStep();
-
-  // a nightly reboot-free resync: SNTP re-syncs on its own every hour by default
   delay(2);
 }

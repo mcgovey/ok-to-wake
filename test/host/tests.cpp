@@ -1,0 +1,512 @@
+// Host tests for the ok-to-wake night light.
+// Build and run:  make -C test/host test
+#include <cmath>
+#include <cstring>
+#include "minitest.h"
+#include "rig.h"
+#include "okw_schedule.h"
+
+using okw::Scene;
+using okw::Screen;
+
+static Scene sceneAtLocal(okw::Settings &s, int y, int mo, int d, int h, int mi, float *ring = nullptr) {
+  okw::Nap nap;
+  auto si = okw::sceneAt(nyc(y, mo, d, h, mi), s, nap);
+  if (ring) *ring = si.ring;
+  return si.scene;
+}
+
+// ---------------------------------------------------------------------------
+// Schedule
+// ---------------------------------------------------------------------------
+TEST("schedule: weekday night, yellow, green, dark at the right minutes") {
+  okw::Settings s;   // 7:00 wake, 7 PM bed, 15 min yellow, 60 min green
+  // Mon 21 Dec 2026 evening into Tue 22 Dec morning
+  CHECK(sceneAtLocal(s, 2026, 12, 21, 18, 59) == Scene::Dark);
+  CHECK(sceneAtLocal(s, 2026, 12, 21, 19, 0) == Scene::Night);
+  CHECK(sceneAtLocal(s, 2026, 12, 21, 23, 59) == Scene::Night);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 3, 0) == Scene::Night);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 6, 44) == Scene::Night);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 6, 45) == Scene::Almost);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 6, 59) == Scene::Almost);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 7, 0) == Scene::Wake);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 7, 59) == Scene::Wake);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 8, 0) == Scene::Dark);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 13, 0) == Scene::Dark);
+}
+
+TEST("schedule: weekend wake time applies Sat and Sun mornings only") {
+  okw::Settings s;
+  s.wakeWe = 8 * 60;
+  // Fri 25 Dec night -> Sat 26 Dec morning uses 8:00
+  CHECK(sceneAtLocal(s, 2026, 12, 26, 7, 0) == Scene::Night);
+  CHECK(sceneAtLocal(s, 2026, 12, 26, 7, 45) == Scene::Almost);
+  CHECK(sceneAtLocal(s, 2026, 12, 26, 8, 0) == Scene::Wake);
+  CHECK(sceneAtLocal(s, 2026, 12, 27, 8, 0) == Scene::Wake);    // Sunday
+  CHECK(sceneAtLocal(s, 2026, 12, 28, 7, 0) == Scene::Wake);    // Monday back to 7:00
+  CHECK(sceneAtLocal(s, 2026, 12, 28, 8, 0) == Scene::Dark);
+}
+
+TEST("schedule: shrinking ring covers the last hour and ends at wake") {
+  okw::Settings s;
+  float r;
+  sceneAtLocal(s, 2026, 12, 22, 5, 59, &r); CHECK(r < 0);
+  sceneAtLocal(s, 2026, 12, 22, 6, 0, &r);  CHECK(std::fabs(r - 1.0f) < 0.001f);
+  sceneAtLocal(s, 2026, 12, 22, 6, 30, &r); CHECK(std::fabs(r - 0.5f) < 0.001f);
+  sceneAtLocal(s, 2026, 12, 22, 6, 50, &r); CHECK(std::fabs(r - 10.0f / 60) < 0.001f);
+  sceneAtLocal(s, 2026, 12, 22, 7, 0, &r);  CHECK(r < 0);
+}
+
+TEST("schedule: bedtime after midnight") {
+  okw::Settings s;
+  s.bed = 30;   // 12:30 AM
+  CHECK(sceneAtLocal(s, 2026, 12, 21, 23, 0) == Scene::Dark);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 0, 29) == Scene::Dark);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 0, 30) == Scene::Night);
+  CHECK(sceneAtLocal(s, 2026, 12, 22, 7, 0) == Scene::Wake);
+}
+
+// Walk every minute through a night and count scene changes: there must be no
+// flicker to Dark in the middle of the night, even across a clock change.
+static void checkNightIsSolid(int y, int mo, int d, const char *label) {
+  okw::Settings s;
+  okw::Nap nap;
+  time_t start = nyc(y, mo, d, 19, 0), end = nyc(y, mo, d + 1, 6, 44);
+  int bad = 0;
+  for (time_t t = start; t <= end; t += 60)
+    if (okw::sceneAt(t, s, nap).scene != Scene::Night) bad++;
+  CHECK_MSG(bad == 0, "%s: %d minutes not showing the moon", label, bad);
+}
+
+TEST("daylight saving: spring forward night has no gaps, green at 7:00 EDT") {
+  checkNightIsSolid(2027, 3, 13, "spring forward");
+  okw::Settings s;
+  okw::Nap nap;
+  time_t green = okw::sceneAt(nyc(2027, 3, 14, 6, 59), s, nap).nextGreen;
+  CHECK_EQ((long long)green, (long long)1805022000LL);   // 2027-03-14 11:00 UTC = 7:00 EDT
+  CHECK(okw::sceneAt(green - 60, s, nap).scene == Scene::Almost);
+  CHECK(okw::sceneAt(green, s, nap).scene == Scene::Wake);
+}
+
+TEST("daylight saving: fall back night has no gaps, green at 7:00 EST") {
+  checkNightIsSolid(2026, 10, 31, "fall back");
+  okw::Settings s;
+  okw::Nap nap;
+  time_t green = okw::sceneAt(nyc(2026, 11, 1, 6, 59), s, nap).nextGreen;
+  CHECK_EQ((long long)green, (long long)1793534400LL);   // 2026-11-01 12:00 UTC = 7:00 EST
+  CHECK(okw::sceneAt(green, s, nap).scene == Scene::Wake);
+}
+
+TEST("schedule: exactly four changes per day over two weeks") {
+  okw::Settings s;
+  okw::Nap nap;
+  time_t start = nyc(2026, 12, 21, 12, 0);
+  Scene last = okw::sceneAt(start, s, nap).scene;
+  int changes = 0;
+  for (time_t t = start; t < start + 14 * 86400; t += 60) {
+    Scene sc = okw::sceneAt(t, s, nap).scene;
+    if (sc != last) { changes++; last = sc; }
+  }
+  CHECK_EQ(changes, 14 * 4);
+}
+
+TEST("nap: moon with shrinking ring, green for 20 minutes, then dark") {
+  okw::Settings s;
+  okw::Nap nap;
+  time_t t = nyc(2026, 12, 21, 13, 0);
+  nap.start = t; nap.end = t + 90 * 60;
+  auto a = okw::sceneAt(t, s, nap);
+  CHECK(a.scene == Scene::Night); CHECK(std::fabs(a.ring - 1.0f) < 0.001f);
+  auto b = okw::sceneAt(t + 45 * 60, s, nap);
+  CHECK(b.scene == Scene::Night); CHECK(std::fabs(b.ring - 0.5f) < 0.001f);
+  CHECK(okw::sceneAt(t + 90 * 60, s, nap).scene == Scene::Wake);
+  CHECK(okw::sceneAt(t + 109 * 60, s, nap).scene == Scene::Wake);
+  CHECK(okw::sceneAt(t + 110 * 60, s, nap).scene == Scene::Dark);
+  CHECK(!nap.active());
+}
+
+// ---------------------------------------------------------------------------
+// The reported bug: clock stays on forever
+// ---------------------------------------------------------------------------
+
+// The first firmware's pick-up check, copied from its pollMotion(). It only
+// re-centred after 2 s of near-perfect stillness, and it kept the clock alive
+// for as long as it saw "movement", with no limit.
+struct LegacyMotion {
+  float fx = 0, fy = 0, fz = 1, bx = 0, by = 0, bz = 1, px = 0, py = 0, pz = 1;
+  bool baseInit = false;
+  unsigned char hist = 0;
+  int still = 0;
+  bool moved(float x, float y, float z) {
+    fx += 0.3f * (x - fx); fy += 0.3f * (y - fy); fz += 0.3f * (z - fz);
+    if (!baseInit) { bx = fx; by = fy; bz = fz; px = x; py = y; pz = z; baseInit = true; return false; }
+    float step = std::sqrt((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
+    px = x; py = y; pz = z;
+    still = (step < 0.03f) ? still + 1 : 0;
+    if (still >= 40) { bx = fx; by = fy; bz = fz; still = 40; }
+    float nf = std::sqrt(fx * fx + fy * fy + fz * fz), nb = std::sqrt(bx * bx + by * by + bz * bz);
+    float c = (fx * bx + fy * by + fz * bz) / std::fmax(1e-3f, nf * nb);
+    float tilt = std::acos(std::fmin(1.f, std::fmax(-1.f, c))) * 57.2958f;
+    float jolt = std::sqrt((x - bx) * (x - bx) + (y - by) * (y - by) + (z - bz) * (z - bz));
+    hist = ((hist << 1) | (jolt > 0.35f ? 1 : 0)) & 0x3F;
+    return tilt > 20 || __builtin_popcount(hist) >= 4;
+  }
+};
+
+// Seconds the old firmware would spend on the clock in 10 minutes on the nightstand.
+static double legacySecondsOnClock(float noise) {
+  std::mt19937 rng(7);
+  std::normal_distribution<float> n(0, noise);
+  LegacyMotion m;
+  bool onClock = false;
+  uint32_t until = 0, cooldown = 0, onMs = 0;
+  for (uint32_t ms = 0; ms < 600000; ms += 50) {
+    bool moved = m.moved(n(rng), -1 + n(rng), n(rng));   // upright, untouched
+    if (moved) {
+      if (onClock) until = ms + 8000;                    // old code: extend, no cap
+      else if (ms >= cooldown) { onClock = true; until = ms + 8000; }
+    }
+    if (onClock && ms >= until) { onClock = false; cooldown = ms + 4000; }
+    if (onClock) onMs += 50;
+  }
+  return onMs / 1000.0;
+}
+
+TEST("bug: old pick-up check kept the clock on when the board stands upright") {
+  // Documents the cause: with ~0.01 g of sensor jitter the old check never
+  // re-centred, so the untouched board showed the clock almost all the time.
+  double quiet = legacySecondsOnClock(0.003f), jittery = legacySecondsOnClock(0.012f);
+  std::printf("    old firmware, untouched 10 min: %.0f s on clock (0.003 g jitter), %.0f s (0.012 g jitter)\n", quiet, jittery);
+  CHECK(jittery > 500);   // the bug reproduces
+}
+
+TEST("fix: untouched board never shows the clock, whatever the jitter or angle") {
+  const float noises[] = {0.0f, 0.005f, 0.012f, 0.02f, 0.04f};
+  const okw::Settings dflt;
+  Accel angles[] = {{0, -1, 0}, {0, 0, 1}, {0.5f, -0.707f, 0.5f}};
+  for (float nz : noises)
+    for (auto a : angles) {
+      Rig r(nyc(2026, 12, 22, 13, 0));
+      r.noise = nz; r.rest = a;
+      r.idle(10 * 60 * 1000);
+      CHECK_MSG(r.app.clockShows == 0, "noise %.3f g, angle (%.2f,%.2f,%.2f): clock shown %u times",
+                nz, a.x, a.y, a.z, r.app.clockShows);
+      CHECK_MSG(r.panel.dark(), "screen not dark during the day (noise %.3f)", nz);
+    }
+}
+
+TEST("fix: the clock always goes away, even if the motion sensor is stuck") {
+  Rig r(nyc(2026, 12, 22, 13, 0));
+  r.idle(5000);
+  // Faulty sensor: says "picked up / still handling" every tick for 10 minutes.
+  uint32_t onMs = 0;
+  for (int i = 0; i < 12000; i++) {
+    r.ms += 50;
+    r.app.pickedUp(r.ms);
+    r.app.stillHandling(r.ms);
+    r.app.update(r.ms, r.now());
+    r.pres.tick(r.app.frame(r.ms, r.now()), r.ms);
+    if (r.app.screen() == Screen::Clock) onMs += 50;
+  }
+  std::printf("    stuck sensor for 10 min: clock on %.0f s, input muted: %s\n", onMs / 1000.0,
+              r.app.muted(okw::Source::Motion, r.ms) ? "yes" : "no");
+  CHECK(onMs <= FAULT_CAP_HITS * CLOCK_MAX_MS + 1000);   // muted after a few capped showings
+  CHECK(r.app.screen() == Screen::Scene);
+  CHECK(r.app.muted(okw::Source::Motion, r.ms));
+}
+
+// ---------------------------------------------------------------------------
+// Pick-up behaviour
+// ---------------------------------------------------------------------------
+TEST("pick-up: shows the clock once, then the screen goes dark again (daytime)") {
+  Rig r(nyc(2026, 12, 22, 13, 0));
+  r.noise = 0.01f;
+  r.idle(10000);
+  CHECK(r.panel.dark());
+  r.pickUpAndLook(4000);
+  CHECK(r.app.screen() == Screen::Clock);
+  CHECK_EQ(r.app.clockShows, 1u);
+  CHECK(!r.panel.dark());
+  r.idle(CLOCK_SHOW_MS + 5000);   // put down: clock times out, fade, power off
+  CHECK(r.app.screen() == Screen::Scene);
+  CHECK(r.panel.dark());
+  CHECK(!r.panel.power);
+  r.idle(60000);
+  CHECK_EQ(r.app.clockShows, 1u);  // no re-trigger after setting it down
+}
+
+TEST("pick-up: at night the clock is dim and the moon comes back") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.idle(10000);
+  uint8_t nightB = okw::nightBrightness(r.s);
+  CHECK_EQ(r.pres.brightness(), nightB);
+  r.pickUpAndLook(3000);
+  CHECK(r.app.screen() == Screen::Clock);
+  CHECK(r.pres.brightness() <= nightB + 1);
+  r.idle(CLOCK_SHOW_MS + 3000);
+  CHECK(r.app.screen() == Screen::Scene);
+  CHECK(r.pres.shown().scene == Scene::Night);
+  // moon colour visible in the middle of the screen
+  CHECK(r.panel.visible[(okw::SCREEN_H / 2 + r.pres.shown().dy) * okw::SCREEN_W + okw::SCREEN_W / 2 + r.pres.shown().dx - 50] != 0);
+}
+
+TEST("pick-up: knocks on the nightstand don't show the clock") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.noise = 0.01f;
+  r.idle(10000);
+  for (int k = 0; k < 30; k++) {
+    r.step({0.6f, -1.6f, 0.4f});   // single sharp spike
+    r.idle(2000);
+  }
+  CHECK_EQ(r.app.clockShows, 0u);
+}
+
+TEST("pick-up: set down at a new angle, no stuck clock") {
+  Rig r(nyc(2026, 12, 22, 13, 0));
+  r.noise = 0.01f;
+  r.idle(10000);
+  r.pickUpAndLook(3000);
+  r.rest = {0.5f, -0.707f, 0.5f};   // put back leaning ~45 degrees
+  r.idle(120000);
+  CHECK_EQ(r.app.clockShows, 1u);
+  CHECK(r.msOnClock < 20000);
+  CHECK(r.panel.dark());
+}
+
+TEST("pick-up: holding it a long time still ends the clock after the cap") {
+  Rig r(nyc(2026, 12, 22, 13, 0));
+  r.idle(10000);
+  r.pickUpAndLook(60000);   // waving it around for a minute
+  CHECK(r.msOnClock <= CLOCK_MAX_MS + 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Touch
+// ---------------------------------------------------------------------------
+TEST("touch: tap shows the clock for 8 seconds") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.idle(5000);
+  r.tapAt(180, 100);
+  CHECK(r.app.screen() == Screen::Clock);
+  r.idle(CLOCK_SHOW_MS - 1000);
+  CHECK(r.app.screen() == Screen::Clock);
+  r.idle(1500);
+  CHECK(r.app.screen() == Screen::Scene);
+}
+
+TEST("touch: a single glitchy read is not a tap") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.idle(5000);
+  okw::TouchTracker t;
+  int taps = 0;
+  for (int i = 0; i < 200; i++) {   // one stray read every 500 ms
+    auto e = t.feed((i % 20 == 0) ? 1 : 0, 100, 100, 1000 + i * 25);
+    if (e != okw::TouchTracker::Event::None) taps++;
+  }
+  CHECK_EQ(taps, 0);
+}
+
+TEST("touch: flickering touch chip can't keep the clock on") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.idle(5000);
+  uint32_t on = 0;
+  for (int k = 0; k < 600; k++) {          // 10 minutes of phantom taps every second
+    for (int i = 0; i < 3; i++) r.step(r.rest, 1, 50, 50);
+    for (int i = 0; i < 17; i++) r.step(r.rest, 0);
+  }
+  on = r.msOnClock;
+  std::printf("    phantom taps every second for 10 min: clock on %.0f s\n", on / 1000.0);
+  CHECK(r.app.muted(okw::Source::Touch, r.ms) || r.app.screen() == Screen::Scene);
+  CHECK(on < 60000);
+}
+
+TEST("touch: stuck finger reading gives one long press, no taps") {
+  okw::TouchTracker t;
+  int taps = 0, longs = 0;
+  for (uint32_t ms = 0; ms < 120000; ms += 30) {
+    auto e = t.feed(1, 100, 100, ms);
+    if (e == okw::TouchTracker::Event::Tap) taps++;
+    if (e == okw::TouchTracker::Event::LongPress) longs++;
+  }
+  CHECK_EQ(taps, 0);
+  CHECK_EQ(longs, 1);
+}
+
+TEST("touch: long press edits wake times, + adds 15 minutes, Done saves") {
+  Rig r(nyc(2026, 12, 22, 20, 0));
+  r.idle(5000);
+  r.press(100, 100, LONG_PRESS_MS + 200);
+  CHECK(r.app.screen() == Screen::Edit);
+  okw::Rect b[5];
+  okw::editButtonRects(b);
+  r.tapAt(b[1].x + 10, b[1].y + 10);   // weekday +
+  CHECK_EQ(r.s.wakeWd, 7 * 60 + 15);
+  r.tapAt(b[2].x + 10, b[2].y + 10);   // weekend -
+  CHECK_EQ(r.s.wakeWe, 7 * 60 - 15);
+  CHECK(r.app.takeSettingsChanged());
+  r.tapAt(b[4].x + 10, b[4].y + 10);   // Done
+  CHECK(r.app.screen() == Screen::Scene);
+}
+
+TEST("touch: edit screen times out after 20 seconds") {
+  Rig r(nyc(2026, 12, 22, 20, 0));
+  r.idle(5000);
+  r.press(100, 100, LONG_PRESS_MS + 200);
+  CHECK(r.app.screen() == Screen::Edit);
+  r.idle(EDIT_TIMEOUT_MS + 1000);
+  CHECK(r.app.screen() == Screen::Scene);
+}
+
+TEST("nap: daytime tap offers nap buttons; 1.5h button starts a nap") {
+  Rig r(nyc(2026, 12, 22, 13, 0));
+  r.idle(5000);
+  r.tapAt(180, 100);
+  okw::Frame f = r.app.frame(r.ms, r.now());
+  CHECK(f.napButtons);
+  okw::Rect b[3]; int mins[3];
+  okw::napButtonRects(f, b, mins);
+  r.tapAt(b[1].x + 20, b[1].y + 20);
+  CHECK(r.app.nap().active());
+  CHECK_EQ((long long)(r.app.nap().end - r.app.nap().start), 90LL * 60);
+  r.idle(2000);
+  CHECK(r.pres.shown().scene == Scene::Night);
+  CHECK(r.pres.shown().ringPermille >= 995);
+}
+
+TEST("nap: long press ends a nap early") {
+  Rig r(nyc(2026, 12, 22, 13, 0));
+  r.idle(2000);
+  r.app.startNap(60, r.now());
+  r.idle(5000);
+  CHECK(r.pres.shown().scene == Scene::Night);
+  r.press(100, 100, LONG_PRESS_MS + 200);
+  CHECK(!r.app.nap().active());
+  r.idle(CLOCK_SHOW_MS + 5000);
+  CHECK(r.panel.dark());
+}
+
+// ---------------------------------------------------------------------------
+// A whole simulated day on the "panel"
+// ---------------------------------------------------------------------------
+TEST("full day: what's actually visible, minute by minute") {
+  Rig r(nyc(2026, 12, 21, 12, 0));
+  // Run 24 h at 50 ms ticks would be slow; jump the clock forward a minute at a
+  // time and let the loop run a few ticks each minute.
+  int litDay = 0, darkNight = 0;
+  for (int m = 0; m < 24 * 60; m++) {
+    r.t0 += 60 - 3;   // 64 ticks below add 3.2 s, so wall time advances ~1 minute per loop
+    for (int i = 0; i < 64; i++) r.step(r.rest);   // run the loop until any fade settles
+    okw::Nap nap;
+    Scene want = okw::sceneAt(r.now(), r.s, nap).scene;
+    if (want == Scene::Dark && !r.panel.dark()) litDay++;
+    if (want != Scene::Dark && r.panel.dark()) {
+      darkNight++;
+      time_t t = r.now(); struct tm lt; localtime_r(&t, &lt);
+      std::printf("    dark at %02d:%02d: want %s, shown %s bri %u power %d\n", lt.tm_hour, lt.tm_min, okw::sceneName(want),
+                  okw::sceneName(r.pres.shown().scene), r.panel.brightness, r.panel.power);
+    }
+  }
+  CHECK_MSG(litDay == 0, "%d daytime minutes with something lit", litDay);
+  CHECK_MSG(darkNight == 0, "%d night/wake minutes with a dark screen", darkNight);
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+TEST("render: drift never pushes the picture off the screen") {
+  okw::Settings s;
+  okw::App app(s);
+  app.setTimeValid(true);
+  SoftCanvas cv;
+  for (uint32_t k = 0; k < 200; k++) {
+    uint32_t ms = k * DRIFT_STEP_MS;
+    okw::Frame f = app.frame(ms, nyc(2026, 12, 22, 6, 30));
+    okw::render(f, cv);
+    int x0, y0, x1, y1;
+    CHECK(cv.litBox(x0, y0, x1, y1));
+    CHECK_MSG(x0 > 0 && y0 > 0 && x1 < okw::SCREEN_W - 1 && y1 < okw::SCREEN_H - 1,
+              "drift step %u clipped: box %d,%d..%d,%d", k, x0, y0, x1, y1);
+  }
+}
+
+TEST("render: the moon moves over time (burn-in protection)") {
+  okw::Settings s;
+  okw::App app(s);
+  app.setTimeValid(true);
+  int maxShift = 0;
+  okw::Frame f0 = app.frame(0, nyc(2026, 12, 22, 2, 0));
+  for (uint32_t k = 1; k < 100; k++) {
+    okw::Frame f = app.frame(k * DRIFT_STEP_MS, nyc(2026, 12, 22, 2, 0));
+    maxShift = std::max(maxShift, std::abs(f.dx - f0.dx) + std::abs(f.dy - f0.dy));
+  }
+  CHECK(maxShift >= DRIFT_PX);
+}
+
+TEST("render: daytime frame is completely black") {
+  okw::Settings s;
+  okw::App app(s);
+  app.setTimeValid(true);
+  SoftCanvas cv;
+  okw::Frame f = app.frame(0, nyc(2026, 12, 22, 13, 0));
+  CHECK(f.scene == Scene::Dark);
+  CHECK_EQ(f.brightness, 0);
+  okw::render(f, cv);
+  CHECK_EQ(cv.litPixels(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi and settings
+// ---------------------------------------------------------------------------
+TEST("wifi: hotspot only after 3 minutes down, off 2 minutes after reconnecting") {
+  okw::NetPolicy p;
+  CHECK(p.wantAP(false, false, 0));              // nothing saved: setup hotspot
+  okw::NetPolicy q;
+  uint32_t t = 0;
+  CHECK(!q.wantAP(true, true, t));               // normal
+  t += 1000; CHECK(!q.wantAP(true, false, t));   // router reboots
+  t += 120000; CHECK(!q.wantAP(true, false, t)); // 2 min down: still no hotspot
+  t += 61000; CHECK(q.wantAP(true, false, t));   // 3 min: hotspot on
+  t += 1000; CHECK(q.wantAP(true, true, t));     // back: hotspot stays a bit
+  t += 121000; CHECK(!q.wantAP(true, true, t));  // then off
+}
+
+TEST("wifi: losing Wi-Fi all night doesn't change the light") {
+  // The schedule only needs the clock, which keeps running from the RTC.
+  okw::Settings s;
+  okw::App app(s);
+  app.setTimeValid(true);
+  okw::NetPolicy net;
+  time_t t = nyc(2026, 12, 21, 19, 0);
+  int wrong = 0;
+  for (int m = 0; m < 13 * 60; m++, t += 60) {
+    app.setApOn(net.wantAP(true, false, (uint32_t)m * 60000));
+    app.update((uint32_t)m * 60000, t);
+    okw::Nap nap;
+    if (app.frame((uint32_t)m * 60000, t).scene != okw::sceneAt(t, s, nap).scene) wrong++;
+  }
+  CHECK_EQ(wrong, 0);
+}
+
+TEST("settings: time parsing and clamping") {
+  CHECK_EQ(okw::parseHHMM("07:30", -1), 450);
+  CHECK_EQ(okw::parseHHMM("7:05", -1), 425);
+  CHECK_EQ(okw::parseHHMM("23:59:00", -1), 1439);
+  CHECK_EQ(okw::parseHHMM("24:00", -1), -1);
+  CHECK_EQ(okw::parseHHMM("7.30", -1), -1);
+  CHECK_EQ(okw::parseHHMM("", -1), -1);
+  CHECK_EQ(okw::parseHHMM("ab:cd", -1), -1);
+  okw::Settings s;
+  s.wakeWd = -15; s.nightLvl = 99; s.green = 0;
+  s.sanitize();
+  CHECK_EQ(s.wakeWd, 1425);
+  CHECK_EQ(s.nightLvl, 10);
+  CHECK_EQ(s.green, 5);
+  char buf[16];
+  okw::formatHHMM(0, true, buf, sizeof buf); CHECK(std::strcmp(buf, "12:00 AM") == 0);
+  okw::formatHHMM(13 * 60 + 5, true, buf, sizeof buf); CHECK(std::strcmp(buf, "1:05 PM") == 0);
+}
+
+int main(int argc, char **argv) {
+  useNewYorkTime();
+  return mt::runAll(argc > 1 ? argv[1] : nullptr);
+}
