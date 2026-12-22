@@ -4,6 +4,7 @@
 #include <string>
 #include <sys/stat.h>
 #include "rig.h"
+#include "legacy_main.h"
 
 using okw::Scene;
 using okw::Screen;
@@ -121,6 +122,51 @@ int main(int argc, char **argv) {
     b4.longPress(1000, nyc(2026, 12, 22, 20, 0));
     addB(frameAt(b4, 1000, nyc(2026, 12, 22, 20, 0)), "edit-wifi-on.png", "edit, Wi-Fi window on");
     bsheet.save("battery-screens.png");
+
+    // First minutes after power-on at 9 PM, board standing up, 0.012 g jitter:
+    // the old firmware (main before this PR) vs this one, and this one with no time yet.
+    {
+      const time_t nine = nyc(2026, 12, 21, 21, 0);
+      const uint32_t at[6] = {500, 2000, 5000, 10000, 30000, 60000};
+      Sheet fm(6, 3);
+      std::mt19937 rng(11);
+      std::normal_distribution<float> n(0, 0.012f);
+      LegacyMain m;
+      int k = 0;
+      for (uint32_t ms = 0; ms <= 60000 && k < 6; ms += 10) {
+        m.loop(ms, nine + ms / 1000, n(rng), -1 + n(rng), n(rng), 0);
+        if (ms != at[k]) continue;
+        okw::Frame f;
+        f.scene = Scene::Night;
+        f.ringPermille = -1;
+        if (m.ui == LegacyMain::CLOCK) { f.screen = Screen::Clock; f.clockMin = 21 * 60; f.greenMin = 7 * 60; }
+        f.brightness = m.brightness(nine + ms / 1000);
+        char cap[48];
+        snprintf(cap, sizeof cap, "old %.1fs: %s", ms / 1000.0, m.ui == LegacyMain::CLOCK ? "clock" : "moon");
+        fm.put(k, draw(f), cap);
+        k++;
+      }
+      Rig r(nine);
+      r.noise = 0.012f;
+      k = 0;
+      for (uint32_t t = 0; t <= 60000 && k < 6; t += 50) {
+        r.step(r.rest);
+        if (t + 50 < at[k]) continue;
+        char cap[48];
+        snprintf(cap, sizeof cap, "new %.1fs: %s", at[k] / 1000.0, r.app.screen() == Screen::Clock ? "clock" : "moon");
+        fm.put(6 + k, visible(r), cap);
+        k++;
+      }
+      okw::App nt(s);
+      for (int i = 0; i < 6; i++) {
+        nt.setApOn(i >= 4);
+        okw::Frame f = frameAt(nt, at[i], nine);
+        char cap[48];
+        snprintf(cap, sizeof cap, "no time: %s", i >= 4 ? "hotspot on" : "waiting");
+        fm.put(12 + i, draw(f), cap);
+      }
+      fm.save("first-minutes-at-night.png");
+    }
   }
 
   // 2. A whole night, every 30 minutes, as the panel shows it

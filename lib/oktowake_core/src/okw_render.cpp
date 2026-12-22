@@ -168,7 +168,8 @@ void render(const Frame &f, Canvas &cv) {
     case Scene::Almost: drawRisingSun(cv, cx, cy); drawRing(cv, cx, cy, f.ringPermille, SUNUP); break;
     case Scene::Wake:   drawSun(cv, cx, cy); break;
     case Scene::Setup: {
-      uint16_t c = rgb565(150, 150, 150), w = rgb565(255, 255, 255);
+      // Amber, never white: this can show at night after a long power cut.
+      uint16_t c = rgb565(170, 90, 0), w = rgb565(255, 140, 0);
       if (f.apOn) {
         textCentered(cv, "Set me up", cx, cy - 110, 3, c);
         textCentered(cv, "Join Wi-Fi:", cx, cy - 50, 2, c);

@@ -26,7 +26,7 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (1.8" 368x448 AMOLED, t
 All of the logic (schedule, nap, pick-up detection, touch gestures, timeouts, what's drawn, when the screen fades and turns off) lives in `lib/oktowake_core/`, which is plain C++ with no Arduino code. The board firmware (`ok_to_wake/ok_to_wake.ino`) is only glue: it reads the sensors, passes them in, and pushes the pixels out. The same core runs on your Mac in tests:
 
 ```bash
-make -C test/host test      # a few seconds: 43 tests, ~600 checks
+make -C test/host test      # a few seconds: 47 tests, ~600 checks
 make -C test/host frames    # renders every screen and a simulated night to test/host/out/
 ```
 
@@ -47,15 +47,26 @@ What the tests drive, in simulated time:
 | `screens.png` | every screen |
 | `night-every-30min.png` | 6 PM to 9 AM as the panel shows it, with brightness |
 | `pickup-2am.png` / `pickup-1pm.png` | picking it up and putting it back, second by second |
+| `first-minutes-at-night.png` | power-on at 9 PM: old code, new code, and new code with no time yet |
 | `battery-screens.png` | low battery at night, battery text on the clock, the edit screen's Wi-Fi button |
 | `timeline.csv` | minute by minute: scene, brightness, panel power, ring, drift |
 
 ![a night](preview/night.png)
 ![pick-up at 2 AM](preview/pickup-2am.png)
 
-### The bug you hit (clock never going away)
+### Last night's problems, on the old code and this one
 
-The first version decided "picked up" by comparing against a resting position that only reset after 2 seconds of near-perfect stillness, and it kept the clock up for as long as it saw movement, with no limit. With the board standing upright and about 0.01 g of sensor jitter, it never reset, so it saw "movement" forever. The test `bug: old pick-up check...` runs that old code: untouched for 10 minutes, it spends 600 of 600 seconds on the clock. The new detector lets the resting position drift slowly and must see the board settle before it can fire again. The clock now has a hard 20-second cap, and an input that misbehaves gets muted for 10 minutes. The jitter level on your board isn't confirmed yet; `/status` and the serial log now show it.
+`test/host/legacy_main.h` is the pick-up, touch and timeout code from main before this change, transcribed so it runs on a computer. The `last night:` tests run it next to the new code:
+
+- **Clock instead of the red moon at power-on.** The old pick-up check started its "resting position" from a filter that assumed the board lies flat. Standing up, it saw a 67-degree tilt at boot and showed the clock: about 10 seconds with a quiet sensor, the whole two minutes with 0.012 g of vibration. Lying flat it was fine. The new code shows the moon from the first frame.
+- **Screen never switching off in the day.** Same cause: with the clock stuck on, the old code kept the panel lit (600 of 600 seconds in the test). The new code: 0 seconds.
+- **A tap doing nothing.** With the clock already stuck on, a tap just showed the same clock again.
+
+![first minutes at night, old vs new](preview/first-minutes-at-night.png)
+
+Which of these your board hit depends on how it was standing and how noisy its sensor is, which only the board can show (`/status` reports `accel_jitter_g` and `tilt_deg`).
+
+The new detector lets the resting position drift slowly and must see the board settle before it can fire again. The clock has a hard 20-second cap, and an input that misbehaves gets muted for 10 minutes.
 
 ### Running on battery
 
@@ -66,6 +77,7 @@ When the board runs on its LiPo (USB unplugged, read from the AXP2101 battery ch
 - **The board light-sleeps in 200 ms slices** between loop passes, with the motion sensor still running, so picking it up shows the clock within a fraction of a second. A touch ends a slice at once through the touch chip's interrupt pin. If that pin stays low with no finger on the screen, the board stops using it for 10 minutes rather than waking nonstop.
 - **CPU at 80 MHz.**
 - **Clock kept on the RTC.** While it light-sleeps, the ESP32 keeps time on a rough internal oscillator. Once a minute the firmware compares it with the board's crystal RTC and corrects it if they're 2 s or more apart. A test runs a night with the internal clock 2% fast: without the correction green comes 14 minutes early; with it, within a second.
+- **No time yet** (clock chip lost power, no Wi-Fi): the "Getting the time" and setup screens are amber, never white, and "Getting the time" is as dim as the night light.
 - **Low battery (20% or less):** a small red battery icon in the corner of the night and wake screens; the clock screen shows the percentage, or "charging"/"USB power".
 - `/status` adds `usb`, `charging`, `battery_pct`, `battery_mv`, `radio_on`, `sleep_wakes`, `touch_wakes`, `asleep_pct`, `touch_wake_muted`, `rtc_corrections` and `rtc_drift_s` (how far off the internal clock was at the last check), and `reset_reason` (8 or 6 would mean the watchdog rebooted it).
 

@@ -5,6 +5,7 @@
 #include "minitest.h"
 #include "rig.h"
 #include "okw_schedule.h"
+#include "legacy_main.h"
 
 using okw::Scene;
 using okw::Screen;
@@ -132,27 +133,6 @@ TEST("nap: moon with shrinking ring, green for 20 minutes, then dark") {
 // The first firmware's pick-up check, copied from its pollMotion(). It only
 // re-centred after 2 s of near-perfect stillness, and it kept the clock alive
 // for as long as it saw "movement", with no limit.
-struct LegacyMotion {
-  float fx = 0, fy = 0, fz = 1, bx = 0, by = 0, bz = 1, px = 0, py = 0, pz = 1;
-  bool baseInit = false;
-  unsigned char hist = 0;
-  int still = 0;
-  bool moved(float x, float y, float z) {
-    fx += 0.3f * (x - fx); fy += 0.3f * (y - fy); fz += 0.3f * (z - fz);
-    if (!baseInit) { bx = fx; by = fy; bz = fz; px = x; py = y; pz = z; baseInit = true; return false; }
-    float step = std::sqrt((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
-    px = x; py = y; pz = z;
-    still = (step < 0.03f) ? still + 1 : 0;
-    if (still >= 40) { bx = fx; by = fy; bz = fz; still = 40; }
-    float nf = std::sqrt(fx * fx + fy * fy + fz * fz), nb = std::sqrt(bx * bx + by * by + bz * bz);
-    float c = (fx * bx + fy * by + fz * bz) / std::fmax(1e-3f, nf * nb);
-    float tilt = std::acos(std::fmin(1.f, std::fmax(-1.f, c))) * 57.2958f;
-    float jolt = std::sqrt((x - bx) * (x - bx) + (y - by) * (y - by) + (z - bz) * (z - bz));
-    hist = ((hist << 1) | (jolt > 0.35f ? 1 : 0)) & 0x3F;
-    return tilt > 20 || __builtin_popcount(hist) >= 4;
-  }
-};
-
 // Seconds the old firmware would spend on the clock in 10 minutes on the nightstand.
 static double legacySecondsOnClock(float noise) {
   std::mt19937 rng(7);
@@ -704,4 +684,132 @@ TEST("battery: no sleep while the clock, edit screen, a fade or a press is activ
 int main(int argc, char **argv) {
   useNewYorkTime();
   return mt::runAll(argc > 1 ? argv[1] : nullptr);
+}
+
+// ---- Last night (Dec 21-22): the three problems, on the old code and the new ----
+// Old = LegacyMain (main before this PR). New = the Rig running the real core.
+// Sensor jitter: the QMI8658's datasheet noise works out to about 0.001 g per
+// axis at this rate; 0.012 g stands in for a nightstand with some vibration.
+// Neither is measured on Kev's board.
+
+struct FirstMinutes { double clockS = 0, moonS = 0, litDayS = 0; double firstMoonS = -1; };
+
+static FirstMinutes oldFirstMinutes(time_t start, Accel rest, float noise, uint32_t durMs) {
+  std::mt19937 rng(11);
+  std::normal_distribution<float> n(0, noise > 0 ? noise : 1e-9f);
+  LegacyMain m;
+  FirstMinutes r;
+  for (uint32_t ms = 0; ms < durMs; ms += 10) {
+    time_t now = start + ms / 1000;
+    m.loop(ms, now, rest.x + n(rng), rest.y + n(rng), rest.z + n(rng), 0);
+    if (ms % 50) continue;
+    bool clock = m.ui == LegacyMain::CLOCK;
+    if (clock) r.clockS += 0.05;
+    if (!clock && m.scene(now) == Scene::Night) { r.moonS += 0.05; if (r.firstMoonS < 0) r.firstMoonS = ms / 1000.0; }
+    if (m.scene(now) == Scene::Dark && m.brightness(now) > 0) r.litDayS += 0.05;
+  }
+  return r;
+}
+
+static FirstMinutes newFirstMinutes(time_t start, Accel rest, float noise, uint32_t durMs) {
+  Rig r(start);   // starts a second after boot, like millis() on the board
+  r.noise = noise;
+  r.rest = rest;
+  FirstMinutes f;
+  for (uint32_t t = 0; t < durMs; t += 50) {
+    r.step(rest);
+    bool clock = r.app.screen() == Screen::Clock;
+    if (clock) f.clockS += 0.05;
+    if (!clock && r.pres.shown().scene == Scene::Night && !r.panel.dark()) {
+      f.moonS += 0.05;
+      if (f.firstMoonS < 0) f.firstMoonS = t / 1000.0;
+    }
+    if (r.pres.shown().scene == Scene::Dark && !r.panel.dark()) f.litDayS += 0.05;
+  }
+  return f;
+}
+
+TEST("last night: powered on at 9 PM standing up, old code showed the clock, not the red moon") {
+  const time_t nine = nyc(2026, 12, 21, 21, 0);
+  const Accel upright{0, -1, 0}, flat{0, 0, 1};
+  const float noises[] = {0.001f, 0.012f};
+  for (float nz : noises) {
+    FirstMinutes o = oldFirstMinutes(nine, upright, nz, 120000), w = newFirstMinutes(nine, upright, nz, 120000);
+    std::printf("    upright, %.3f g jitter, first 2 min: old showed the clock %.0f s | new clock %.0f s, red moon at %.2f s\n",
+                nz, o.clockS, w.clockS, w.firstMoonS);
+    CHECK(o.clockS >= 5);                       // old: boots into the clock
+    CHECK(w.clockS == 0);                       // new: never
+    CHECK(w.firstMoonS >= 0 && w.firstMoonS <= 0.1);   // red moon straight away
+  }
+  // Lying flat (gravity along the axis the old code assumed) the old code was fine at boot.
+  FirstMinutes of = oldFirstMinutes(nine, flat, 0.001f, 120000);
+  std::printf("    flat on its back, old code: clock %.0f s\n", of.clockS);
+  CHECK(of.clockS == 0);
+}
+
+TEST("last night: in the day the old screen stayed lit; the new one switches off") {
+  const time_t one = nyc(2026, 12, 22, 13, 0);
+  const Accel upright{0, -1, 0};
+  FirstMinutes o1 = oldFirstMinutes(one, upright, 0.001f, 600000), o2 = oldFirstMinutes(one, upright, 0.012f, 600000);
+  FirstMinutes w2 = newFirstMinutes(one, upright, 0.012f, 600000);
+  std::printf("    10 min after power-on at 1 PM, standing up: old lit %.0f s (0.001 g), %.0f s (0.012 g) | new lit %.0f s\n",
+              o1.litDayS, o2.litDayS, w2.litDayS);
+  CHECK(o2.litDayS > 500);    // old: clock never went away with some vibration
+  CHECK(w2.litDayS == 0);
+}
+
+TEST("last night: a tap on the old code could do nothing visible") {
+  // With the clock already stuck on, a tap just re-showed the same clock.
+  std::mt19937 rng(3);
+  std::normal_distribution<float> n(0, 0.012f);
+  LegacyMain m;
+  time_t nine = nyc(2026, 12, 21, 21, 0);
+  uint32_t ms = 0;
+  auto run = [&](uint32_t dur, int fingers) {
+    for (uint32_t end = ms + dur; ms < end; ms += 10) m.loop(ms, nine + ms / 1000, n(rng), -1 + n(rng), n(rng), fingers);
+  };
+  run(60000, 0);
+  bool clockBefore = m.ui == LegacyMain::CLOCK;
+  run(150, 1); run(30000, 0);
+  bool clockAfter30s = m.ui == LegacyMain::CLOCK;
+  std::printf("    old code at 9 PM: clock up before the tap: %s, still up 30 s after it: %s\n",
+              clockBefore ? "yes" : "no", clockAfter30s ? "yes" : "no");
+  CHECK(clockBefore && clockAfter30s);
+
+  Rig r(nine);
+  r.noise = 0.012f;
+  r.idle(60000);
+  CHECK(r.app.screen() == Screen::Scene);
+  r.tapAt(184, 224);
+  CHECK(r.app.screen() == Screen::Clock);
+  r.idle(10000);
+  CHECK(r.app.screen() == Screen::Scene);
+}
+
+// ---- #3: setup and "Getting the time" screens are amber, never white ----------
+static bool allAmber(const SoftCanvas &cv, int *lit) {
+  *lit = 0;
+  for (auto p : cv.px) {
+    if (!p) continue;
+    (*lit)++;
+    int r = (p >> 11) & 0x1F, g = (p >> 5) & 0x3F, b = p & 0x1F;
+    if (b != 0 || r * 2 < g) return false;   // no blue; red at least as strong as green
+  }
+  return true;
+}
+
+TEST("#3: setup and 'Getting the time' screens are amber and as dim as the night light") {
+  okw::Settings s;
+  for (bool ap : {true, false}) {
+    okw::App a(s);
+    a.setApOn(ap);   // time not valid yet
+    okw::Frame f = a.frame(1000, nyc(2026, 12, 22, 2, 0));
+    CHECK(f.scene == Scene::Setup);
+    SoftCanvas cv;
+    okw::render(f, cv);
+    int lit = 0;
+    bool amber = allAmber(cv, &lit);
+    CHECK_MSG(amber && lit > 100, "%s screen: amber %d, lit pixels %d", ap ? "setup" : "getting-the-time", amber, lit);
+    if (!ap) CHECK_MSG(f.brightness <= okw::nightBrightness(s), "getting-the-time brightness %u", f.brightness);
+  }
 }

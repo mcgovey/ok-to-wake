@@ -195,7 +195,9 @@ Frame App::frame(uint32_t ms, time_t now) const {
         case Scene::Night:  f.brightness = nightBrightness(s_); break;
         case Scene::Almost: f.brightness = almostBrightness(s_); break;
         case Scene::Wake:   f.brightness = wakeBrightness(s_); break;
-        case Scene::Setup:  f.brightness = 15; break;
+        // Readable while you're setting it up; otherwise as dim as the night light,
+        // since without the time it can't tell whether she's asleep.
+        case Scene::Setup:  f.brightness = apOn_ ? 15 : nightBrightness(s_); break;
         default:            f.brightness = 0; break;
       }
       if (si.scene != Scene::Dark && lowBattery(power_)) setBattery();   // low-battery icon
