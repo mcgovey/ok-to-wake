@@ -185,6 +185,10 @@ void render(const Frame &f, Canvas &cv) {
     }
     default: break;   // dark: nothing
   }
+  if (f.testLevel >= 0) {   // brightness test: the panel value now on screen
+    snprintf(buf, sizeof buf, "%d", f.testLevel);
+    textCentered(cv, buf, cx, cy + 140, 5, rgb565(255, 70, 0));
+  }
   if (f.lowBattery && f.scene != Scene::Dark) {   // low-battery icon, top right
     const int x = SCREEN_W - 48 + f.dx / 2, y = 16 + f.dy / 2;
     const uint16_t c = rgb565(255, 60, 0);

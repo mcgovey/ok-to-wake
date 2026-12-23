@@ -844,3 +844,32 @@ TEST("touch: a quick 40 ms tap counts") {
   for (int i = 0; i < 30; i++, ms += 10) if (t.feed(0, -1, -1, ms) == okw::TouchTracker::Event::Tap) taps++;
   CHECK_EQ(taps, 1);
 }
+
+// ---- Brightness test (Dec 23: the night screen never showed on the board) ----
+TEST("brightness test: steps the moon through panel values with the number on screen, then returns") {
+  okw::Settings s;
+  okw::App a(s);
+  a.setTimeValid(true);
+  time_t night = nyc(2026, 12, 23, 2, 0);
+  a.startBrightnessTest(1000);
+  int seen[64] = {}, n = 0;
+  for (uint32_t ms = 1000; ms < 1000 + 16 * BRIGHT_TEST_STEP_MS; ms += 500) {
+    okw::Frame f = a.frame(ms, night);
+    CHECK(f.scene == Scene::Night && f.screen == Screen::Scene);
+    CHECK(f.testLevel == f.brightness);
+    if (n == 0 || seen[n - 1] != f.testLevel) seen[n++] = f.testLevel;
+  }
+  CHECK_EQ(n, 16);
+  CHECK_EQ(seen[0], 1);
+  CHECK_EQ(seen[15], 60);
+  SoftCanvas cv;
+  okw::render(a.frame(1000, night), cv);   // the number is drawn below the moon
+  int lit = 0;
+  for (int y = okw::SCREEN_H / 2 + 130; y < okw::SCREEN_H; y++)
+    for (int x = 0; x < okw::SCREEN_W; x++) if (cv.get(x, y)) lit++;
+  CHECK(lit > 50);
+  okw::Frame after = a.frame(1000 + 16 * BRIGHT_TEST_STEP_MS, night);
+  CHECK_EQ(after.testLevel, -1);
+  CHECK_EQ(after.brightness, okw::nightBrightness(s));
+  CHECK(a.previewActive(2000));   // keeps the board awake on battery during the test
+}

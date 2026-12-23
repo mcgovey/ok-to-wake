@@ -21,6 +21,7 @@ struct Frame {
   int16_t clockMin = -1;        // minutes after midnight shown on the clock
   int16_t greenMin = -1;        // "green at" / "nap ends" time
   bool napLine = false;         // line under the clock says "nap ends" instead of "green at"
+  int16_t testLevel = -1;       // brightness test: the value shown on screen, -1 = no test
   bool napButtons = false;
   bool apOn = false;
   int16_t editWd = 0, editWe = 0;
@@ -64,6 +65,8 @@ class App {
 
   bool takeSettingsChanged() { bool c = settingsChanged_; settingsChanged_ = false; return c; }
   bool takeWifiToggle() { bool t = wifiToggle_; wifiToggle_ = false; return t; }   // edit screen's Wi-Fi button
+  void startBrightnessTest(uint32_t ms);
+  int brightnessTestLevel(uint32_t ms) const;   // -1 when no test is running
   bool previewActive(uint32_t ms) const;
   Screen screen() const { return screen_; }
   const Nap &nap() const { return nap_; }
@@ -85,6 +88,8 @@ class App {
   uint32_t clockShownAt_ = 0, uiUntil_ = 0, cooldownUntil_ = 0, previewUntil_ = 0;
   Scene previewScene_ = Scene::Dark;
   bool previewOn_ = false;
+  bool brightTestOn_ = false;
+  uint32_t brightTestStart_ = 0;
 
   // fault guard: ring buffer of recent trigger times per source
   uint32_t evt_[2][FAULT_SLOTS] = {};
