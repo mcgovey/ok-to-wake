@@ -58,6 +58,7 @@ button.alt{background:#333}.dot{display:inline-block;width:12px;height:12px;bord
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="pv_night"><button class="alt">Preview moon</button></form>
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="pv_almost"><button class="alt">Preview yellow</button></form>
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="pv_wake"><button class="alt">Preview green</button></form>
+<form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="brighttest"><button class="alt">Night brightness test (1 min)</button></form>
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="demo"><button class="alt">Play a whole day in 2 minutes</button></form>
 <p class="note">Previews last 15 seconds. The 2-minute demo runs 6 PM to 6 PM on the real screen, then goes back to the real time.
 Sensor readings: <a href="/status" style="color:#8bd">/status</a></p>

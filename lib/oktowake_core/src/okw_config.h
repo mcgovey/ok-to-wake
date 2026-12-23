@@ -66,6 +66,11 @@
 #define DRIFT_PX               16
 #define DRIFT_STEP_MS          (90UL * 1000UL)
 
+// Brightness test (settings page): the night moon at each of these panel
+// brightness values, BRIGHT_TEST_STEP_MS each, with the number on screen, so
+// the lowest value the panel really shows can be read off in a dark room.
+#define BRIGHT_TEST_STEP_MS    4000UL
+
 // Preview (from the settings page)
 #define PREVIEW_MS             15000UL
 

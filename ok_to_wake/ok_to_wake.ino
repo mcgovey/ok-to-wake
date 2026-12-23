@@ -581,6 +581,7 @@ void handleAction() {
   else if (a == "pv_night") app.preview(okw::Scene::Night, ms);
   else if (a == "pv_almost") app.preview(okw::Scene::Almost, ms);
   else if (a == "pv_wake") app.preview(okw::Scene::Wake, ms);
+  else if (a == "brighttest") { app.startBrightnessTest(ms); LOGLN("[test] night brightness test started"); }
   redirectHome();
 }
 
