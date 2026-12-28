@@ -59,8 +59,22 @@ struct SleepInputs {
   bool presenterSettled = true;// no fade in progress
   bool screenIsScene = true;   // not showing the clock or edit screen
   bool previewOrDemo = false;
+  uint32_t quietMs = 0;        // time since the last touch, movement, clock or fade
 };
 uint32_t planSleepMs(const SleepInputs &in);
+
+// Why the board stayed awake instead of sleeping (for the battery log).
+enum class Blocker : uint8_t { None = 0, NotOnBattery, Wifi, Pressing, Moving, Fading, NotScene, Preview, kCount };
+Blocker sleepBlocker(const SleepInputs &in);
+const char *blockerName(Blocker b);
+
+// Adds up where the time went between battery log lines.
+struct SleepLedger {
+  uint32_t asleepMs = 0, timerWakes = 0, touchWakes = 0;
+  uint32_t awakeMs[(int)Blocker::kCount] = {};   // [None] = awake doing a loop pass between sleeps
+  void reset() { *this = SleepLedger(); }
+  uint32_t totalMs() const;
+};
 
 // Guards against a touch interrupt pin that's stuck low: every sleep would
 // end at once. Counts wake-ups that didn't come with a real touch.

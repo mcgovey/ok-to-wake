@@ -21,6 +21,7 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <time.h>
 #include <sys/time.h>
 #include "esp_sntp.h"
@@ -164,6 +165,9 @@ DNSServer dns;
 bool apOn = false;
 bool radioOn = false;        // Wi-Fi hardware running (station and/or hotspot)
 bool serverStarted = false;  // web server only starts once Wi-Fi is up (lwIP asserts otherwise)
+bool fsOk = false;               // flash file system for the battery log
+const char *BATTERY_LOG = "/battery.csv";
+const char *BATTERY_LOG_OLD = "/battery-old.csv";
 
 // ---- Small helpers ----------------------------------------------------------------
 static bool i2cPing(uint8_t addr) {
@@ -402,6 +406,16 @@ void ensureWebServer() {
   server.on("/save", HTTP_POST, handleSave);
   server.on("/action", HTTP_POST, handleAction);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/battery", HTTP_GET, []() {
+    String out;
+    if (fsOk) {
+      for (const char *name : {BATTERY_LOG_OLD, BATTERY_LOG}) {
+        File f = LittleFS.open(name, FILE_READ);
+        if (f) { out += f.readString(); f.close(); }
+      }
+    }
+    server.send(200, "text/plain", out.length() ? out : String("no battery log yet"));
+  });
   server.on("/log", HTTP_GET, []() { server.send(200, "text/plain", logDump()); });
   server.onNotFound(redirectHome);   // also makes the setup hotspot open the page on phones
   server.begin();
@@ -624,6 +638,7 @@ void setup() {
   LOGF("[boot] Ok-to-wake starting (reset reason %d)\n", (int)esp_reset_reason());
   loadSettings();
   applyTimezone();
+  batteryLogBoot();
 
   Wire.begin(IIC_SDA, IIC_SCL);
   expanderResetPulse();
@@ -720,6 +735,63 @@ void setup() {
 // Short slices (200 ms) with the IMU left running, so picking the board up still
 // shows the clock within a fraction of a second. A touch ends a slice at once
 // through TP_INT; if that pin is stuck low, TouchWakeGuard stops using it.
+// ---- Battery log, kept in flash so it survives the night ------------------------
+// One line every BATTERY_LOG_EVERY_MS: what the battery reads and where the time
+// went (asleep, or awake and why). Read it at http://oktowake.local/battery
+// once the board is plugged back in.
+okw::SleepLedger ledger;
+uint32_t lastBatteryLog = 0;
+
+void batteryLogLine(const char *line) {
+  if (!fsOk) return;
+  File f = LittleFS.open(BATTERY_LOG, FILE_APPEND);
+  if (!f) return;
+  f.println(line);
+  bool full = f.size() > 96 * 1024;
+  f.close();
+  if (full) {   // keep two files at most, so the log never fills the flash
+    LittleFS.remove(BATTERY_LOG_OLD);
+    LittleFS.rename(BATTERY_LOG, BATTERY_LOG_OLD);
+  }
+}
+
+void batteryLogBoot() {
+  fsOk = LittleFS.begin(true);
+  if (!fsOk) { LOGLN("[battery-log] flash file system unavailable; no battery log"); return; }
+  char line[96];
+  snprintf(line, sizeof line, "# boot, reset reason %d", (int)esp_reset_reason());
+  batteryLogLine(line);
+  if (!LittleFS.exists(BATTERY_LOG) || LittleFS.open(BATTERY_LOG).size() < 40)
+    batteryLogLine("time,uptime_s,battery_mv,battery_pct,usb,charging,wifi,scene,brightness,asleep_pct,"
+                   "timer_wakes,touch_wakes,awake_work_s,awake_usb_s,awake_wifi_s,awake_press_s,awake_moving_s,"
+                   "awake_fade_s,awake_clock_s,awake_preview_s");
+}
+
+void batteryLogTick(uint32_t ms) {
+  if (ms - lastBatteryLog < BATTERY_LOG_EVERY_MS) return;
+  lastBatteryLog = ms;
+  char t[24] = "--";
+  if (realTimeValid()) {
+    time_t now = time(nullptr);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    strftime(t, sizeof t, "%Y-%m-%d %H:%M", &lt);
+  }
+  uint32_t total = ledger.totalMs();
+  double asleep = total ? 100.0 * ledger.asleepMs / total : 0;
+  char line[320];
+  int n = snprintf(line, sizeof line, "%s,%lu,%u,%d,%d,%d,%d,%s,%u,%.1f,%lu,%lu", t, (unsigned long)(ms / 1000),
+                   power.mv, power.pct, power.usb, power.charging, radioOn, okw::sceneName(presenter.shown().scene),
+                   presenter.brightness(), asleep, (unsigned long)ledger.timerWakes, (unsigned long)ledger.touchWakes);
+  for (int i = 0; i < (int)okw::Blocker::kCount && n < (int)sizeof line - 12; i++)
+    n += snprintf(line + n, sizeof line - n, ",%.1f", ledger.awakeMs[i] / 1000.0);
+  batteryLogLine(line);
+  LOGF("[battery-log] %s", line);
+  ledger.reset();
+}
+
+uint32_t lastBusyMs = 0, lastSleepMark = 0;
+
 void maybeSleep(uint32_t ms) {
   okw::SleepInputs si;
   si.onBattery = okw::onBattery(power);
@@ -729,10 +801,17 @@ void maybeSleep(uint32_t ms) {
   si.presenterSettled = presenter.brightness() == presenter.shown().brightness;
   si.screenIsScene = app.screen() == okw::Screen::Scene;
   si.previewOrDemo = demoOn || app.previewActive(ms);
+  if (si.pressing || si.moving || !si.presenterSettled || !si.screenIsScene || si.previewOrDemo) lastBusyMs = ms;
+  si.quietMs = ms - lastBusyMs;
   uint32_t slice = okw::planSleepMs(si);
 #ifdef OKW_NO_SLEEP
   slice = 0;
 #endif
+  // time since the last call: awake, either doing a loop pass between sleeps or held awake
+  uint32_t nowMs = millis();
+  okw::Blocker why = slice ? okw::Blocker::None : okw::sleepBlocker(si);
+  ledger.awakeMs[(int)why] += nowMs - lastSleepMark;
+  lastSleepMark = nowMs;
   static uint32_t lastSlice = 1;
   if ((slice > 0) != (lastSlice > 0)) {
     LOGF("[sleep] %s (battery %d wifi %d pressing %d moving %d fading %d screen %d preview %d)",
@@ -740,7 +819,10 @@ void maybeSleep(uint32_t ms) {
          !si.presenterSettled, (int)app.screen(), si.previewOrDemo);
     lastSlice = slice;
   }
-  if (!slice) { delay(1); return; }
+  if (!slice) {
+    delay(1);
+    return;
+  }
 
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_sleep_enable_timer_wakeup((uint64_t)slice * 1000ULL);
@@ -751,7 +833,10 @@ void maybeSleep(uint32_t ms) {
   }
   int64_t t0 = esp_timer_get_time();
   esp_light_sleep_start();
-  uptimeAsleepMs += (uint32_t)((esp_timer_get_time() - t0) / 1000);
+  uint32_t slept = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+  uptimeAsleepMs += slept;
+  ledger.asleepMs += slept;
+  lastSleepMark = millis();
   sleepWakes++;
   if (touchWake) {
     // Wake-up needs a level interrupt; awake, a held finger would fire it nonstop.
@@ -763,8 +848,10 @@ void maybeSleep(uint32_t ms) {
   // Read the sensors right away instead of waiting for the next poll interval.
   lastTouchPoll = 0;
   lastImu = 0;
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_GPIO) ledger.timerWakes++;
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
     gpioWakes++;
+    ledger.touchWakes++;
     DLOGF("[sleep] woken by the touch pin");
     uint32_t now = millis();
     int fingers = touchOk ? (int)touchChip->IIC_Read_Device_Value(
@@ -836,5 +923,6 @@ void loop() {
                   ax, ay, az, jitter, motion.tilt(), motion.armed(), (unsigned long)tapCount,
                   (unsigned long)pickupCount, (unsigned long)app.clockShows, b, radioOn, 100.0 * uptimeAsleepMs / ms);
   }
+  batteryLogTick(ms);
   maybeSleep(ms);
 }

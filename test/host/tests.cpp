@@ -873,3 +873,65 @@ TEST("brightness test: steps the moon through panel values with the number on sc
   CHECK_EQ(after.brightness, okw::nightBrightness(s));
   CHECK(a.previewActive(2000));   // keeps the board awake on battery during the test
 }
+
+// ---- Battery: longer sleep once quiet (Dec 28: "battery life still sucks") ----
+TEST("battery: a quiet night wakes about once a second, and the light still changes on time") {
+  Rig r(nyc(2026, 12, 21, 18, 50));
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(2000);
+  int late = 0;
+  okw::Nap nap;
+  time_t end = nyc(2026, 12, 22, 7, 1);
+  while (r.now() < end) {
+    r.step(r.rest);
+    if (r.now() % 60 == 2 && r.pres.shown().scene != okw::sceneAt(r.now(), r.s, nap).scene) late++;
+  }
+  double hours = (r.ms - 1000) / 3600000.0;
+  std::printf("    12 h night: %.0f timer wake-ups (%.2f a second), late scene changes: %d\n", (double)r.timerWakes,
+              r.timerWakes / (hours * 3600), late);
+  CHECK(r.timerWakes < 50000);   // was ~216,000 with 200 ms slices all night
+  CHECK_EQ(late, 0);
+  CHECK(r.pres.shown().scene == Scene::Wake);
+}
+
+TEST("battery: picked up after a quiet hour, the clock shows within about a second") {
+  Rig r(nyc(2026, 12, 22, 2, 0));
+  r.battery();
+  r.noise = 0.002f;
+  r.policy.ntpSynced(r.now());
+  r.idle(3600 * 1000);
+  CHECK_EQ(r.app.clockShows, 0u);
+  // tilt it up and hold it, as a parent would
+  Accel to{0, -0.5f, -0.866f};
+  uint32_t start = r.ms, shownAt = 0;
+  while (r.ms - start < 5000) {
+    r.step(to);
+    if (!shownAt && r.app.screen() == Screen::Clock) shownAt = r.ms;
+  }
+  std::printf("    clock showed %u ms after the pick-up\n", shownAt ? shownAt - start : 0);
+  CHECK(shownAt != 0);
+  CHECK(shownAt - start <= 1300);
+}
+
+TEST("battery: the sleep ledger says why the board stayed awake") {
+  okw::SleepInputs in;
+  in.onBattery = false;
+  CHECK(okw::sleepBlocker(in) == okw::Blocker::NotOnBattery);
+  in.onBattery = true; in.wifiOn = true;
+  CHECK(okw::sleepBlocker(in) == okw::Blocker::Wifi);
+  in.wifiOn = false; in.moving = true;
+  CHECK(okw::sleepBlocker(in) == okw::Blocker::Moving);
+  in.moving = false; in.screenIsScene = false;
+  CHECK(okw::sleepBlocker(in) == okw::Blocker::NotScene);
+  in.screenIsScene = true;
+  CHECK(okw::sleepBlocker(in) == okw::Blocker::None);
+  CHECK_EQ(okw::planSleepMs(in), SLEEP_SLICE_MS);
+  in.quietMs = SLEEP_LONG_AFTER_MS;
+  CHECK_EQ(okw::planSleepMs(in), SLEEP_SLICE_LONG_MS);
+  CHECK(std::strcmp(okw::blockerName(okw::Blocker::Wifi), "wifi") == 0);
+
+  Rig r(nyc(2026, 12, 22, 13, 0));   // plugged in: the whole time is "usb"
+  r.idle(10000);
+  CHECK(r.ledger.awakeMs[(int)okw::Blocker::NotOnBattery] >= 9000);
+}

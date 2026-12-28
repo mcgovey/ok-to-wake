@@ -58,10 +58,32 @@ WifiPlan PowerPolicy::tick(uint32_t ms, time_t now, const PowerState &p, bool ha
   return plan;
 }
 
+Blocker sleepBlocker(const SleepInputs &in) {
+  if (!in.onBattery) return Blocker::NotOnBattery;
+  if (in.wifiOn) return Blocker::Wifi;
+  if (in.pressing) return Blocker::Pressing;
+  if (in.moving) return Blocker::Moving;
+  if (!in.presenterSettled) return Blocker::Fading;
+  if (!in.screenIsScene) return Blocker::NotScene;
+  if (in.previewOrDemo) return Blocker::Preview;
+  return Blocker::None;
+}
+
+const char *blockerName(Blocker b) {
+  static const char *names[] = {"work", "usb", "wifi", "press", "moving", "fade", "clock", "preview"};
+  int i = (int)b;
+  return i >= 0 && i < (int)Blocker::kCount ? names[i] : "?";
+}
+
+uint32_t SleepLedger::totalMs() const {
+  uint32_t t = asleepMs;
+  for (auto v : awakeMs) t += v;
+  return t;
+}
+
 uint32_t planSleepMs(const SleepInputs &in) {
-  if (!in.onBattery || in.wifiOn) return 0;
-  if (in.pressing || in.moving || !in.presenterSettled || !in.screenIsScene || in.previewOrDemo) return 0;
-  return SLEEP_SLICE_MS;
+  if (sleepBlocker(in) != Blocker::None) return 0;
+  return in.quietMs >= SLEEP_LONG_AFTER_MS ? SLEEP_SLICE_LONG_MS : SLEEP_SLICE_MS;
 }
 
 bool TouchWakeGuard::allowed(uint32_t ms) const { return !(mutedFlag_ && before(ms, muteUntil_)); }

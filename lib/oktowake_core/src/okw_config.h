@@ -90,6 +90,9 @@
 // pick-up clock to work, so the board sleeps in short slices instead of for
 // minutes at a time. A touch wakes it immediately.
 #define SLEEP_SLICE_MS         200UL
+#define SLEEP_SLICE_LONG_MS    1000UL          // once nothing has happened for SLEEP_LONG_AFTER_MS:
+#define SLEEP_LONG_AFTER_MS    10000UL         // a pick-up still shows the clock within about a second
+#define BATTERY_LOG_EVERY_MS   (5UL * 60000UL) // battery log line in flash this often
 #define GPIO_WAKE_FAULT_COUNT  20              // touch-pin wake-ups with no actual touch...
 #define GPIO_WAKE_FAULT_WINDOW_MS 60000UL      // ...within a minute means the pin is stuck:
 #define GPIO_WAKE_MUTE_MS      600000UL        // stop waking on it for 10 minutes
