@@ -123,6 +123,24 @@ int main(int argc, char **argv) {
     addB(frameAt(b4, 1000, nyc(2026, 12, 22, 20, 0)), "edit-wifi-on.png", "edit, Wi-Fi window on");
     bsheet.save("battery-screens.png");
 
+    // Dec 28: no Wi-Fi saved, on battery
+    Sheet wsheet(3, 1);
+    int wi = 0;
+    auto addW = [&](const okw::Frame &f, const std::string &file, const std::string &cap) {
+      auto px = draw(f);
+      savePng(px, file);
+      wsheet.put(wi++, px, cap);
+    };
+    okw::App w1(s); w1.setTimeValid(true); w1.setPower(low); w1.setHasSsid(false); w1.setWifiOn(false);
+    w1.tap(10, 10, 1000, nyc(2026, 12, 22, 3, 0));
+    addW(frameAt(w1, 1000, nyc(2026, 12, 22, 3, 0)), "clock-no-wifi.png", "3 AM picked up, no Wi-Fi saved");
+    okw::App w2(s); w2.setTimeValid(true); w2.setHasSsid(false); w2.setApOn(true);
+    w2.tap(10, 10, 1000, nyc(2026, 12, 22, 13, 0));
+    addW(frameAt(w2, 1000, nyc(2026, 12, 22, 13, 0)), "clock-no-wifi-hotspot.png", "1 PM, setup hotspot on");
+    okw::App w3(s); w3.setHasSsid(false); w3.setWifiOn(false);
+    addW(frameAt(w3, 0, 0), "setup-radio-off.png", "no time, radio off on battery");
+    wsheet.save("wifi-screens.png");
+
     // First minutes after power-on at 9 PM, board standing up, 0.012 g jitter:
     // the old firmware (main before this PR) vs this one, and this one with no time yet.
     {

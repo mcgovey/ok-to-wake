@@ -34,7 +34,7 @@ button.alt{background:#333}.dot{display:inline-block;width:12px;height:12px;bord
 <label>Yellow starts (min before) <input type="number" name="almost" min="0" max="60" value="%ALMOST%"></label>
 <label>Green stays on (min) <input type="number" name="green" min="5" max="240" value="%GREEN%"></label>
 <label>Shrinking ring (last min) <input type="number" name="ring" min="0" max="240" value="%RING%"></label>
-<label>Night brightness (1&ndash;10) <input type="number" name="nightLvl" min="1" max="10" value="%NIGHTLVL%"></label>
+<label>Night brightness: the number from the brightness test (1&ndash;60) <input type="number" name="nightBri" min="1" max="60" value="%NIGHTBRI%"></label>
 <label>Green brightness (1&ndash;10) <input type="number" name="wakeLvl" min="1" max="10" value="%WAKELVL%"></label>
 </fieldset>
 
@@ -58,6 +58,7 @@ button.alt{background:#333}.dot{display:inline-block;width:12px;height:12px;bord
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="pv_night"><button class="alt">Preview moon</button></form>
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="pv_almost"><button class="alt">Preview yellow</button></form>
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="pv_wake"><button class="alt">Preview green</button></form>
+<form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="brighttest"><button class="alt">Night brightness test (1 min)</button></form>
 <form method="post" action="/action" style="display:inline"><input type="hidden" name="do" value="demo"><button class="alt">Play a whole day in 2 minutes</button></form>
 <p class="note">Previews last 15 seconds. The 2-minute demo runs 6 PM to 6 PM on the real screen, then goes back to the real time.
 Sensor readings: <a href="/status" style="color:#8bd">/status</a></p>

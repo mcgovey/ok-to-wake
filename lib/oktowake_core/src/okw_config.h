@@ -66,6 +66,11 @@
 #define DRIFT_PX               16
 #define DRIFT_STEP_MS          (90UL * 1000UL)
 
+// Brightness test (settings page): the night moon at each of these panel
+// brightness values, BRIGHT_TEST_STEP_MS each, with the number on screen, so
+// the lowest value the panel really shows can be read off in a dark room.
+#define BRIGHT_TEST_STEP_MS    4000UL
+
 // Preview (from the settings page)
 #define PREVIEW_MS             15000UL
 
@@ -78,6 +83,12 @@
 #define WIFI_WINDOW_MS         (5UL * 60000UL) // on-demand Wi-Fi window on battery (edit screen button)
 #define NTP_SYNC_INTERVAL_SEC  (24UL * 3600UL) // on battery: brief Wi-Fi time sync once a day
 #define NTP_SYNC_TIMEOUT_MS    20000UL         // give up on the daily sync after this long
+// On battery with no Wi-Fi saved or no valid time, the radio and setup hotspot
+// run only this long after power-up or unplugging, then switch off (they used
+// to stay on all night, which kept the board from ever sleeping). A tap on the
+// "Set me up" screen, the edit screen's Wi-Fi button or plugging in opens it again.
+#define SETUP_WINDOW_MS        (10UL * 60000UL)
+#define NO_TIME_RETRY_MS       (60UL * 60000UL) // on battery, Wi-Fi saved but no time: try once an hour
 #define BATTERY_POLL_MS        30000UL         // read the battery chip this often
 #define CPU_MHZ                80              // plenty for this screen, saves power
 
@@ -85,6 +96,9 @@
 // pick-up clock to work, so the board sleeps in short slices instead of for
 // minutes at a time. A touch wakes it immediately.
 #define SLEEP_SLICE_MS         200UL
+#define SLEEP_SLICE_LONG_MS    1000UL          // once nothing has happened for SLEEP_LONG_AFTER_MS:
+#define SLEEP_LONG_AFTER_MS    10000UL         // a pick-up still shows the clock within about a second
+#define BATTERY_LOG_EVERY_MS   (5UL * 60000UL) // battery log line in flash this often
 #define GPIO_WAKE_FAULT_COUNT  20              // touch-pin wake-ups with no actual touch...
 #define GPIO_WAKE_FAULT_WINDOW_MS 60000UL      // ...within a minute means the pin is stuck:
 #define GPIO_WAKE_MUTE_MS      600000UL        // stop waking on it for 10 minutes

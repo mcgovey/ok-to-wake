@@ -45,8 +45,10 @@ struct Rig {
   okw::TouchWakeGuard wakeGuard;
   okw::ClockKeeper clockKeeper;
   okw::WifiPlan plan;
-  bool hasSsid = true, connected = true, intStuck = false;
+  bool hasSsid = true, connected = true, intStuck = false, timeValid = true;
   uint32_t msAsleep = 0, gpioWakes = 0, timerWakes = 0;
+  uint32_t lastBusy = 0;
+  okw::SleepLedger ledger;
   // The ESP32's own clock keeps time from a rough internal oscillator while it
   // light-sleeps; the board's RTC chip has a crystal. sleepClockError is how far
   // off the internal clock runs during sleep (0.02 = 2% fast). The RTC is exact.
@@ -75,20 +77,27 @@ struct Rig {
     si.presenterSettled = pres.brightness() == pres.shown().brightness;
     si.screenIsScene = app.screen() == okw::Screen::Scene;
     si.previewOrDemo = app.previewActive(ms);
+    if (si.pressing || si.moving || !si.presenterSettled || !si.screenIsScene || si.previewOrDemo) lastBusy = ms;
+    si.quietMs = ms - lastBusy;
     uint32_t slice = okw::planSleepMs(si);
+    if (!slice) ledger.awakeMs[(int)okw::sleepBlocker(si)] += 50;
     if (slice) {
       bool gpio = wakeGuard.allowed(ms) && (fingers > 0 || intStuck);
       uint32_t slept = gpio ? 1 : slice;   // a touch (or a stuck pin) ends the sleep at once
       ms += slept;
       msAsleep += slept;
+      ledger.asleepMs += slept;
+      ledger.awakeMs[0] += 3;
       sysErrMs += slept * sleepClockError;
-      if (gpio) { gpioWakes++; wakeGuard.onWake(ms, fingers > 0); } else timerWakes++;
+      if (gpio) { gpioWakes++; wakeGuard.onWake(ms, fingers > 0 && !touch.stuck()); } else timerWakes++;
       ms += 3;   // awake for one loop pass after each wake (touch + IMU reads over I2C)
     } else {
       ms += 50;
     }
     if (rtcResync && clockKeeper.due(ms)) sysErrMs += 1000.0 * clockKeeper.check(ms, now(), trueNow(), true);
-    plan = policy.tick(ms, now(), power, hasSsid, true, connected);
+    plan = policy.tick(ms, now(), power, hasSsid, timeValid, connected && hasSsid && plan.wifi);
+    app.setTimeValid(timeValid);
+    app.setHasSsid(hasSsid);
     app.setPower(power);
     app.setWifiOn(plan.wifi);
     app.setApOn(plan.ap);
@@ -101,6 +110,7 @@ struct Rig {
     Accel m = sample(a);
     if (motion.feed(m.x, m.y, m.z, ms)) app.pickedUp(ms);
     else if (motion.moving()) app.stillHandling(ms);
+    if (app.takeWifiOpen()) policy.openWifiWindow(ms);
     if (app.takeWifiToggle()) policy.toggleWifiWindow(ms);
     app.update(ms, now());
     pres.tick(app.frame(ms, now()), ms);

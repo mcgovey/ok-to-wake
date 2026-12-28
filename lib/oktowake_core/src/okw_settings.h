@@ -6,6 +6,7 @@ namespace okw {
 
 struct Settings {
   int wakeWd, wakeWe, bed, almost, green, ring, nap, nightLvl, wakeLvl;
+  int nightBri;             // night panel value as the brightness test shows it (1..60); 0 = use nightLvl
   Settings();
   void sanitize();          // clamp everything to sane ranges
 };

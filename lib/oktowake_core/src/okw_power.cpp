@@ -25,10 +25,20 @@ void PowerPolicy::toggleWifiWindow(uint32_t ms) {
   windowUntil_ = ms + WIFI_WINDOW_MS;
 }
 
+void PowerPolicy::openWifiWindow(uint32_t ms) {
+  windowOpen_ = true;
+  windowUntil_ = ms + WIFI_WINDOW_MS;
+}
+
 bool PowerPolicy::wifiWindowOpen(uint32_t ms) const { return windowOpen_ && before(ms, windowUntil_); }
+
+bool PowerPolicy::setupWindowOpen(uint32_t ms) const { return seen_ && before(ms, externalMs_ + SETUP_WINDOW_MS); }
 
 WifiPlan PowerPolicy::tick(uint32_t ms, time_t now, const PowerState &p, bool hasSsid, bool timeValid, bool connected) {
   if (windowOpen_ && !before(ms, windowUntil_)) windowOpen_ = false;
+  if (!seen_ || !onBattery(p)) { seen_ = true; externalMs_ = ms; lastTryMs_ = ms; }
+  bool setup = setupWindowOpen(ms);
+  if (setup) lastTryMs_ = ms;
 
   // Daily brief time sync while on battery
   if (onBattery(p) && hasSsid && timeValid) {
@@ -40,13 +50,24 @@ WifiPlan PowerPolicy::tick(uint32_t ms, time_t now, const PowerState &p, bool ha
       syncing_ = false;
       lastSync_ = now;   // try again tomorrow
     }
+  } else if (onBattery(p) && hasSsid && !timeValid && !setup) {
+    // No valid time: a brief try once an hour instead of the radio on all night
+    if (!syncing_ && (uint32_t)(ms - lastTryMs_) >= NO_TIME_RETRY_MS) {
+      syncing_ = true;
+      syncStartMs_ = ms;
+    }
+    if (syncing_ && (uint32_t)(ms - syncStartMs_) > NTP_SYNC_TIMEOUT_MS) {
+      syncing_ = false;
+      lastTryMs_ = ms;
+    }
   } else {
     syncing_ = false;
   }
 
   WifiPlan plan;
   plan.syncing = syncing_;
-  plan.wifi = !hasSsid || !timeValid || !onBattery(p) || wifiWindowOpen(ms) || syncing_;
+  bool needSetup = !hasSsid || !timeValid;
+  plan.wifi = !onBattery(p) || (needSetup && setup) || wifiWindowOpen(ms) || syncing_;
   if (plan.wifi) {
     if (!netActive_) { net_ = NetPolicy(); netActive_ = true; }
     bool ap = net_.wantAP(hasSsid, connected, ms);
@@ -58,10 +79,32 @@ WifiPlan PowerPolicy::tick(uint32_t ms, time_t now, const PowerState &p, bool ha
   return plan;
 }
 
+Blocker sleepBlocker(const SleepInputs &in) {
+  if (!in.onBattery) return Blocker::NotOnBattery;
+  if (in.wifiOn) return Blocker::Wifi;
+  if (in.pressing) return Blocker::Pressing;
+  if (in.moving) return Blocker::Moving;
+  if (!in.presenterSettled) return Blocker::Fading;
+  if (!in.screenIsScene) return Blocker::NotScene;
+  if (in.previewOrDemo) return Blocker::Preview;
+  return Blocker::None;
+}
+
+const char *blockerName(Blocker b) {
+  static const char *names[] = {"work", "usb", "wifi", "press", "moving", "fade", "clock", "preview"};
+  int i = (int)b;
+  return i >= 0 && i < (int)Blocker::kCount ? names[i] : "?";
+}
+
+uint32_t SleepLedger::totalMs() const {
+  uint32_t t = asleepMs;
+  for (auto v : awakeMs) t += v;
+  return t;
+}
+
 uint32_t planSleepMs(const SleepInputs &in) {
-  if (!in.onBattery || in.wifiOn) return 0;
-  if (in.pressing || in.moving || !in.presenterSettled || !in.screenIsScene || in.previewOrDemo) return 0;
-  return SLEEP_SLICE_MS;
+  if (sleepBlocker(in) != Blocker::None) return 0;
+  return in.quietMs >= SLEEP_LONG_AFTER_MS ? SLEEP_SLICE_LONG_MS : SLEEP_SLICE_MS;
 }
 
 bool TouchWakeGuard::allowed(uint32_t ms) const { return !(mutedFlag_ && before(ms, muteUntil_)); }
