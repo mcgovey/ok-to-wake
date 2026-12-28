@@ -34,7 +34,7 @@ button.alt{background:#333}.dot{display:inline-block;width:12px;height:12px;bord
 <label>Yellow starts (min before) <input type="number" name="almost" min="0" max="60" value="%ALMOST%"></label>
 <label>Green stays on (min) <input type="number" name="green" min="5" max="240" value="%GREEN%"></label>
 <label>Shrinking ring (last min) <input type="number" name="ring" min="0" max="240" value="%RING%"></label>
-<label>Night brightness (1&ndash;10) <input type="number" name="nightLvl" min="1" max="10" value="%NIGHTLVL%"></label>
+<label>Night brightness: the number from the brightness test (1&ndash;60) <input type="number" name="nightBri" min="1" max="60" value="%NIGHTBRI%"></label>
 <label>Green brightness (1&ndash;10) <input type="number" name="wakeLvl" min="1" max="10" value="%WAKELVL%"></label>
 </fieldset>
 

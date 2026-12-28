@@ -24,6 +24,8 @@ struct Frame {
   int16_t testLevel = -1;       // brightness test: the value shown on screen, -1 = no test
   bool napButtons = false;
   bool apOn = false;
+  bool radioOn = false;         // "Set me up" screen: radio on (getting the time) or off (tap to set up)
+  bool noWifiSaved = false;     // clock screen: say that no Wi-Fi is saved
   int16_t editWd = 0, editWe = 0;
   bool editWifiOn = false;      // edit screen's Wi-Fi button state
   int8_t batteryPct = -1;       // battery badge / low icon (only set where it's drawn)
@@ -47,6 +49,7 @@ class App {
   void setApOn(bool v) { apOn_ = v; }
   void setPower(const PowerState &p) { power_ = p; }
   void setWifiOn(bool v) { wifiOn_ = v; }
+  void setHasSsid(bool v) { hasSsid_ = v; }
 
   // Inputs
   void tap(int x, int y, uint32_t ms, time_t now);
@@ -65,6 +68,7 @@ class App {
 
   bool takeSettingsChanged() { bool c = settingsChanged_; settingsChanged_ = false; return c; }
   bool takeWifiToggle() { bool t = wifiToggle_; wifiToggle_ = false; return t; }   // edit screen's Wi-Fi button
+  bool takeWifiOpen() { bool t = wifiOpen_; wifiOpen_ = false; return t; }         // tap on the "Set me up" screen
   void startBrightnessTest(uint32_t ms);
   int brightnessTestLevel(uint32_t ms) const;   // -1 when no test is running
   bool previewActive(uint32_t ms) const;
@@ -83,6 +87,7 @@ class App {
   Settings &s_;
   mutable Nap nap_;
   bool timeValid_ = false, apOn_ = false, settingsChanged_ = false, wifiOn_ = true, wifiToggle_ = false;
+  bool hasSsid_ = true, wifiOpen_ = false;
   PowerState power_;
   Screen screen_ = Screen::Scene;
   uint32_t clockShownAt_ = 0, uiUntil_ = 0, cooldownUntil_ = 0, previewUntil_ = 0;

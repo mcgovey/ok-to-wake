@@ -28,15 +28,20 @@ struct WifiPlan {
 };
 
 // When the radio and hotspot should be on.
-//  - Plugged in (or no battery chip), no Wi-Fi saved yet, or no valid time: Wi-Fi on.
-//  - On battery: Wi-Fi off, except a brief daily time sync and a 5-minute
-//    window you open from the long-press screen.
-//  - Hotspot: as NetPolicy says, but never during the daily sync.
+//  - Plugged in (or no battery chip): Wi-Fi on.
+//  - On battery with Wi-Fi saved and a valid time: off, except a brief daily
+//    time sync and a 5-minute window you open from the long-press screen.
+//  - On battery with no Wi-Fi saved, or no valid time: on for SETUP_WINDOW_MS
+//    after power-up or unplugging, then off. With Wi-Fi saved but no time, a
+//    brief try once an hour. The 5-minute window still works.
+//  - Hotspot: as NetPolicy says, but never during a time sync.
 class PowerPolicy {
  public:
   WifiPlan tick(uint32_t ms, time_t now, const PowerState &p, bool hasSsid, bool timeValid, bool connected);
   void toggleWifiWindow(uint32_t ms);
+  void openWifiWindow(uint32_t ms);
   bool wifiWindowOpen(uint32_t ms) const;
+  bool setupWindowOpen(uint32_t ms) const;
   void ntpSynced(time_t now) { lastSync_ = now; syncing_ = false; }
   time_t lastSync() const { return lastSync_; }
 
@@ -48,6 +53,9 @@ class PowerPolicy {
   bool syncing_ = false;
   uint32_t syncStartMs_ = 0;
   time_t lastSync_ = 0;
+  bool seen_ = false;
+  uint32_t externalMs_ = 0;    // last tick on USB power (or power-up)
+  uint32_t lastTryMs_ = 0;     // last no-time sync attempt
 };
 
 // Decides whether the board may light-sleep right now, and for how long.

@@ -39,7 +39,8 @@ class TouchTracker {
   Event feed(int fingers, int x, int y, uint32_t ms);
   int x() const { return x_; }
   int y() const { return y_; }
-  bool pressing() const { return pressing_; }
+  bool pressing() const { return pressing_ && !stuck_; }   // a stuck reading doesn't count (it would block sleep)
+  bool stuck() const { return pressing_ && stuck_; }       // the chip has reported a finger for over TOUCH_STUCK_MS
 
  private:
   int seen_ = 0;               // consecutive reads with a finger

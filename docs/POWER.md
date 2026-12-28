@@ -5,6 +5,42 @@ found "a 100x optimization". This page puts numbers on each part of the board,
 marks where each number comes from, and lists what the overnight log in this
 build measures on the board itself. Nothing here is measured on Kev's board yet.
 
+## Likely cause: flashing erased the saved Wi-Fi, so the radio stayed on all night
+
+Found Dec 28 from the files and the code, not yet from Kev's board.
+
+1. Every flash so far wrote `firmware/ok-to-wake-factory.bin` at 0x0. That image
+   is one piece from 0x0 to the end of the app, and its settings area (NVS,
+   0x9000 to 0xe000) is all 0xFF, so each flash erased the saved Wi-Fi, wake
+   times and night brightness. `tools/check_flash_images.py` shows this from the
+   bytes. True of every image since v1.
+2. The clock chip (PCF85063) keeps the time through a flash, so the clock is
+   valid and the light looks normal. Nothing on screen said Wi-Fi was missing.
+3. With no Wi-Fi saved, main's power policy (`plan.wifi = !hasSsid || ...`)
+   keeps the radio and the setup hotspot on, on battery too, for good. Radio on
+   counts as "don't sleep", so the board never light-sleeps: 0% asleep over a
+   simulated 12-hour night on main, against 98% in this build.
+4. The radio receiving costs roughly 90 mA by Espressif's ESP32-S3 datasheet,
+   plus the chip awake. At 400 mAh that's about 3 to 4 hours, which matches
+   Waveshare's own "3 to 4 hours with the screen dark" figure and a battery that
+   dies overnight. A flat battery would also explain the Dec 23 screen that
+   wouldn't come on overnight, as well as the brightness idea.
+
+Fixed in this build:
+- **Update command that keeps settings:** `boot_app0.bin` at 0xe000 and
+  `ok-to-wake-update.bin` (the app alone) at 0x10000. Neither write reaches NVS
+  or the battery log. The factory image is now for a blank board only.
+- **Radio on battery:** with no Wi-Fi saved or no valid time, the radio and
+  hotspot run 10 minutes after power-up or unplugging, then switch off. With
+  Wi-Fi saved but no time, a 20-second try once an hour. Setup stays reachable
+  by plugging in, tapping the "Set me up" screen, or the Wi-Fi 5m button.
+- **On screen:** the clock screen says "no Wi-Fi saved" when there's none.
+- **Also found:** a touch chip stuck reporting a finger counted as a press for
+  ever, which also blocked sleep (0% asleep on main in the same 12-hour test).
+  It now stops counting after 30 seconds.
+- **Night brightness setting** takes the panel number the brightness test
+  shows (1 to 60), so the night level can be set straight from the test.
+
 ## What a night needs
 
 | | Figure | Source |
@@ -26,7 +62,7 @@ the chip itself is drawing tens of mA.
 | ESP32-S3 | awake (CPU running) | 20 to 40 mA | Espressif low-power guide |
 | ESP32-S3 | light sleep | 0.24 mA | Espressif low-power guide |
 | ESP32-S3 | deep sleep | 0.007 mA | Espressif low-power guide |
-| ESP32-S3 Wi-Fi | radio on, listening | tens of mA more | estimate, commonly reported; not checked on this board |
+| ESP32-S3 Wi-Fi | radio on, receiving (hotspot running) | roughly 90 mA | Espressif ESP32-S3 datasheet; not measured on this board |
 | Wake-ups, 200 ms slices (main) | 5 a second, ~4 ms awake each at ~25 mA | about 0.5 mA | estimate |
 | Wake-ups, 1 s slices (this build) | 1 a second | about 0.1 mA | estimate |
 | AMOLED panel and its driver chip | lit, very dim moon | unknown, likely several mA or more | estimate; the CO5300 datasheet's current table wasn't readable here |
@@ -48,9 +84,9 @@ something is stopping it from sleeping at all, or the panel draws more than expe
 
 Each of these keeps the ESP32 awake (20 to 40 mA) instead of in light sleep:
 
-1. **Wi-Fi stays on**: no Wi-Fi network saved, or the clock not valid yet. The radio and setup hotspot then stay on all night.
+1. **Wi-Fi stays on**: no Wi-Fi network saved, or the clock not valid yet. The radio and setup hotspot then stay on all night. (The likely cause above; limited to 10 minutes in this build.)
 2. **USB misread**: the AXP2101 reports USB present, or the chip isn't found. Both count as plugged in.
-3. **Motion, a press or a fade that never settles.**
+3. **Motion, a press or a fade that never settles.** A touch reading stuck on "finger down" was one; fixed in this build. A 0.012 g noisy motion sensor holds it awake about 2 s in 4 h in the host test.
 4. **The touch-interrupt pin held low**, so every sleep ends at once. The firmware stops using it after 20 such wake-ups in a minute.
 
 ## Can the motion sensor wake the board by itself?

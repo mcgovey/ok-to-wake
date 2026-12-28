@@ -25,10 +25,20 @@ void PowerPolicy::toggleWifiWindow(uint32_t ms) {
   windowUntil_ = ms + WIFI_WINDOW_MS;
 }
 
+void PowerPolicy::openWifiWindow(uint32_t ms) {
+  windowOpen_ = true;
+  windowUntil_ = ms + WIFI_WINDOW_MS;
+}
+
 bool PowerPolicy::wifiWindowOpen(uint32_t ms) const { return windowOpen_ && before(ms, windowUntil_); }
+
+bool PowerPolicy::setupWindowOpen(uint32_t ms) const { return seen_ && before(ms, externalMs_ + SETUP_WINDOW_MS); }
 
 WifiPlan PowerPolicy::tick(uint32_t ms, time_t now, const PowerState &p, bool hasSsid, bool timeValid, bool connected) {
   if (windowOpen_ && !before(ms, windowUntil_)) windowOpen_ = false;
+  if (!seen_ || !onBattery(p)) { seen_ = true; externalMs_ = ms; lastTryMs_ = ms; }
+  bool setup = setupWindowOpen(ms);
+  if (setup) lastTryMs_ = ms;
 
   // Daily brief time sync while on battery
   if (onBattery(p) && hasSsid && timeValid) {
@@ -40,13 +50,24 @@ WifiPlan PowerPolicy::tick(uint32_t ms, time_t now, const PowerState &p, bool ha
       syncing_ = false;
       lastSync_ = now;   // try again tomorrow
     }
+  } else if (onBattery(p) && hasSsid && !timeValid && !setup) {
+    // No valid time: a brief try once an hour instead of the radio on all night
+    if (!syncing_ && (uint32_t)(ms - lastTryMs_) >= NO_TIME_RETRY_MS) {
+      syncing_ = true;
+      syncStartMs_ = ms;
+    }
+    if (syncing_ && (uint32_t)(ms - syncStartMs_) > NTP_SYNC_TIMEOUT_MS) {
+      syncing_ = false;
+      lastTryMs_ = ms;
+    }
   } else {
     syncing_ = false;
   }
 
   WifiPlan plan;
   plan.syncing = syncing_;
-  plan.wifi = !hasSsid || !timeValid || !onBattery(p) || wifiWindowOpen(ms) || syncing_;
+  bool needSetup = !hasSsid || !timeValid;
+  plan.wifi = !onBattery(p) || (needSetup && setup) || wifiWindowOpen(ms) || syncing_;
   if (plan.wifi) {
     if (!netActive_) { net_ = NetPolicy(); netActive_ = true; }
     bool ap = net_.wantAP(hasSsid, connected, ms);

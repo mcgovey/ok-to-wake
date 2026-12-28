@@ -935,3 +935,149 @@ TEST("battery: the sleep ledger says why the board stayed awake") {
   r.idle(10000);
   CHECK(r.ledger.awakeMs[(int)okw::Blocker::NotOnBattery] >= 9000);
 }
+
+// ---- Dec 28: battery drained overnight. "write-flash 0x0" of the factory image
+// erased the saved settings (Wi-Fi, wake times, night level), the RTC kept the
+// time, so the light looked normal, but with no Wi-Fi saved the old policy kept
+// the radio and setup hotspot on all night, so the board never slept. ----
+
+struct NightStats { double asleepPct; double wifiMin; bool apEarly; int late; uint32_t wifiOffAtMs; };
+
+static NightStats runNight(Rig &r, time_t end, bool checkScenes = true) {
+  NightStats st{0, 0, false, 0, 0};
+  okw::Nap nap;
+  uint32_t start = r.ms, prev = r.ms, wifiMs = 0;
+  bool wasWifi = true;
+  while (r.now() < end) {
+    r.step(r.rest);
+    uint32_t dt = r.ms - prev;
+    prev = r.ms;
+    if (r.plan.wifi) wifiMs += dt;
+    if (r.plan.ap && r.ms - start < 60000) st.apEarly = true;
+    if (wasWifi && !r.plan.wifi && !st.wifiOffAtMs) st.wifiOffAtMs = r.ms - start;
+    wasWifi = r.plan.wifi;
+    if (checkScenes && r.now() % 60 == 2 && r.pres.shown().scene != okw::sceneAt(r.now(), r.s, nap).scene) st.late++;
+  }
+  st.asleepPct = 100.0 * r.ledger.asleepMs / (double)(r.ms - start);
+  st.wifiMin = wifiMs / 60000.0;
+  return st;
+}
+
+TEST("Dec 28: no Wi-Fi saved (settings wiped by a flash), time from the RTC: radio off after 10 min, sleeps all night") {
+  Rig r(nyc(2026, 12, 28, 19, 0));
+  r.battery();
+  r.hasSsid = false;
+  r.connected = false;
+  NightStats st = runNight(r, nyc(2026, 12, 29, 7, 1));
+  std::printf("    asleep %.1f%%, radio on %.1f min, hotspot up at start: %s, late scene changes %d\n", st.asleepPct,
+              st.wifiMin, st.apEarly ? "yes" : "no", st.late);
+  CHECK(st.apEarly);                 // setup still reachable right after power-up
+  CHECK(st.wifiMin <= 10.5);         // was all 12 hours
+  CHECK(st.asleepPct > 95.0);        // was 0%
+  CHECK_EQ(st.late, 0);
+  CHECK(r.pres.shown().scene == Scene::Wake);
+}
+
+TEST("Dec 28: no Wi-Fi saved and no valid time: setup screen, radio off after 10 min, a tap brings the hotspot back") {
+  Rig r(nyc(2026, 12, 28, 19, 0));
+  r.battery();
+  r.hasSsid = false;
+  r.connected = false;
+  r.timeValid = false;
+  r.app.setTimeValid(false);
+  NightStats st = runNight(r, nyc(2026, 12, 28, 23, 0), false);
+  std::printf("    4 h: asleep %.1f%%, radio on %.1f min, hotspot up at start: %s\n", st.asleepPct, st.wifiMin,
+              st.apEarly ? "yes" : "no");
+  CHECK(st.apEarly);
+  CHECK(st.wifiMin <= 10.5);
+  CHECK(st.asleepPct > 95.0);
+  okw::Frame f = r.app.frame(r.ms, r.now());
+  CHECK(f.scene == Scene::Setup);
+  CHECK(!f.radioOn);                 // screen says "Tap for Wi-Fi setup"
+  CHECK(!r.plan.wifi);
+  r.tapAt(184, 224);
+  r.idle(500);
+  CHECK(r.plan.wifi);
+  CHECK(r.plan.ap);                  // OkToWake-Setup is back for 5 minutes
+  r.idle(6 * 60000);
+  CHECK(!r.plan.wifi);
+}
+
+TEST("Dec 28: Wi-Fi saved but no valid time on battery: one 20 s try an hour, not the radio all night") {
+  Rig r(nyc(2026, 12, 28, 19, 0));
+  r.battery();
+  r.connected = false;               // e.g. the router is out of range
+  r.timeValid = false;
+  r.app.setTimeValid(false);
+  NightStats st = runNight(r, nyc(2026, 12, 29, 7, 0), false);
+  std::printf("    12 h: asleep %.1f%%, radio on %.1f min\n", st.asleepPct, st.wifiMin);
+  CHECK(st.wifiMin <= 10.5 + 12 * 0.4);
+  CHECK(st.wifiMin >= 10.0 + 10 * 0.3);   // it does keep trying
+  CHECK(st.asleepPct > 90.0);
+}
+
+TEST("Dec 28: unplugging opens a fresh 10-minute setup window when no Wi-Fi is saved") {
+  Rig r(nyc(2026, 12, 28, 12, 0));
+  r.usb();
+  r.hasSsid = false;
+  r.connected = false;
+  r.idle(30 * 60000);
+  CHECK(r.plan.wifi);                // plugged in: always on
+  r.battery();
+  r.idle(9 * 60000);
+  CHECK(r.plan.wifi);
+  CHECK(r.plan.ap);
+  r.idle(2 * 60000);
+  CHECK(!r.plan.wifi);
+}
+
+TEST("Dec 28: no Wi-Fi saved shows on the clock screen") {
+  Rig r(nyc(2026, 12, 28, 21, 0));
+  r.battery();
+  r.hasSsid = false;
+  r.connected = false;
+  r.idle(2000);
+  r.tapAt(184, 224);
+  okw::Frame f = r.app.frame(r.ms, r.now());
+  CHECK(f.screen == Screen::Clock);
+  CHECK(f.noWifiSaved);
+  r.hasSsid = true;
+  r.idle(100);
+  CHECK(!r.app.frame(r.ms, r.now()).noWifiSaved);
+}
+
+TEST("Dec 28: a touch chip stuck reporting a finger no longer keeps the board awake all night") {
+  Rig r(nyc(2026, 12, 28, 21, 0));
+  r.battery();
+  r.policy.ntpSynced(r.now());
+  r.idle(2000);
+  uint32_t start = r.ms, asleep0 = r.ledger.asleepMs;
+  while (r.ms - start < 3600u * 1000u) r.step(r.rest, 1, 184, 224);   // the chip says "finger down" for an hour
+  double pct = 100.0 * (r.ledger.asleepMs - asleep0) / (double)(r.ms - start);
+  std::printf("    1 h with the touch reading stuck: asleep %.1f%%, touch pin wakes %u\n", pct, r.gpioWakes);
+  CHECK(pct > 80.0);
+  CHECK(r.app.screen() == Screen::Scene);
+}
+
+TEST("Dec 28: a noisy motion sensor (0.012 g) doesn't hold the board awake") {
+  Rig r(nyc(2026, 12, 28, 21, 0));
+  r.battery();
+  r.noise = 0.012f;
+  r.policy.ntpSynced(r.now());
+  NightStats st = runNight(r, nyc(2026, 12, 29, 1, 0));
+  std::printf("    4 h at 0.012 g jitter: asleep %.1f%%, awake for motion %.0f s, clock shows %u\n", st.asleepPct,
+              r.ledger.awakeMs[(int)okw::Blocker::Moving] / 1000.0, r.app.clockShows);
+  CHECK(st.asleepPct > 90.0);
+  CHECK_EQ(r.app.clockShows, 0u);
+}
+
+TEST("night brightness: the setting takes the number from the brightness test") {
+  okw::Settings s;
+  CHECK_EQ((int)okw::nightBrightness(s), 3);   // default level 3 = panel value 3
+  s.nightBri = 12;
+  s.sanitize();
+  CHECK_EQ((int)okw::nightBrightness(s), 12);
+  s.nightBri = 500;
+  s.sanitize();
+  CHECK_EQ((int)okw::nightBrightness(s), 60);
+}

@@ -83,6 +83,12 @@
 #define WIFI_WINDOW_MS         (5UL * 60000UL) // on-demand Wi-Fi window on battery (edit screen button)
 #define NTP_SYNC_INTERVAL_SEC  (24UL * 3600UL) // on battery: brief Wi-Fi time sync once a day
 #define NTP_SYNC_TIMEOUT_MS    20000UL         // give up on the daily sync after this long
+// On battery with no Wi-Fi saved or no valid time, the radio and setup hotspot
+// run only this long after power-up or unplugging, then switch off (they used
+// to stay on all night, which kept the board from ever sleeping). A tap on the
+// "Set me up" screen, the edit screen's Wi-Fi button or plugging in opens it again.
+#define SETUP_WINDOW_MS        (10UL * 60000UL)
+#define NO_TIME_RETRY_MS       (60UL * 60000UL) // on battery, Wi-Fi saved but no time: try once an hour
 #define BATTERY_POLL_MS        30000UL         // read the battery chip this often
 #define CPU_MHZ                80              // plenty for this screen, saves power
 

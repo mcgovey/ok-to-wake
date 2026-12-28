@@ -82,6 +82,7 @@ void loadSettings() {
   S.nap = prefs.getInt("nap", S.nap);
   S.nightLvl = prefs.getInt("nightLvl", S.nightLvl);
   S.wakeLvl = prefs.getInt("wakeLvl", S.wakeLvl);
+  S.nightBri = prefs.getInt("nightBri", S.nightBri);
   wifiSsid = prefs.getString("ssid", "");
   wifiPass = prefs.getString("pass", "");
   tzString = prefs.getString("tz", DEFAULT_TZ);
@@ -101,6 +102,7 @@ void saveSettings() {
   prefs.putInt("nap", S.nap);
   prefs.putInt("nightLvl", S.nightLvl);
   prefs.putInt("wakeLvl", S.wakeLvl);
+  prefs.putInt("nightBri", S.nightBri);
   prefs.putString("ssid", wifiSsid);
   prefs.putString("pass", wifiPass);
   prefs.putString("tz", tzString);
@@ -539,7 +541,7 @@ void handleRoot() {
   p.replace("%GREEN%", String(S.green));
   p.replace("%RING%", String(S.ring));
   p.replace("%NAP%", String(S.nap));
-  p.replace("%NIGHTLVL%", String(S.nightLvl));
+  p.replace("%NIGHTBRI%", String(okw::nightBrightness(S)));
   p.replace("%WAKELVL%", String(S.wakeLvl));
   p.replace("%SSID%", htmlEscape(wifiSsid));
   p.replace("%TZ%", htmlEscape(tzString));
@@ -563,7 +565,7 @@ void handleSave() {
   if (server.hasArg("green")) S.green = server.arg("green").toInt();
   if (server.hasArg("ring")) S.ring = server.arg("ring").toInt();
   if (server.hasArg("nap")) S.nap = server.arg("nap").toInt();
-  if (server.hasArg("nightLvl")) S.nightLvl = server.arg("nightLvl").toInt();
+  if (server.hasArg("nightBri")) S.nightBri = server.arg("nightBri").toInt();
   if (server.hasArg("wakeLvl")) S.wakeLvl = server.arg("wakeLvl").toInt();
   S.sanitize();
   if (server.hasArg("tz") && server.arg("tz").length() > 2) { tzString = server.arg("tz"); applyTimezone(); }
@@ -613,7 +615,8 @@ void handleStatus() {
            "\"motion_muted\":%s,\"touch_muted\":%s,\"last_trigger\":\"%s\",\"wifi\":%s,\"hotspot\":%s,\"radio_on\":%s,"
            "\"usb\":%s,\"charging\":%s,\"battery_pct\":%d,\"battery_mv\":%u,\"pmu_ok\":%s,"
            "\"sleep_wakes\":%lu,\"touch_wakes\":%lu,\"asleep_pct\":%.1f,\"touch_wake_muted\":%s,"
-           "\"rtc_corrections\":%lu,\"rtc_drift_s\":%ld,\"reset_reason\":%d,\"free_heap\":%lu}",
+           "\"rtc_corrections\":%lu,\"rtc_drift_s\":%ld,\"reset_reason\":%d,\"free_heap\":%lu,"
+           "\"wifi_saved\":%s,\"setup_window\":%s,\"night_bri\":%u}",
            boardVersion, touchOk ? "true" : "false", rtcOk ? "true" : "false", imuOk ? "true" : "false",
            realTimeValid() ? "true" : "false", (long)time(nullptr), okw::sceneName(si.scene), (int)f.screen,
            presenter.brightness(), presenter.powered() ? "true" : "false", si.ring, demoOn ? "true" : "false", ax, ay,
@@ -626,7 +629,8 @@ void handleStatus() {
            power.pmuOk ? "true" : "false", (unsigned long)sleepWakes, (unsigned long)gpioWakes,
            ms ? 100.0 * uptimeAsleepMs / ms : 0.0, wakeGuard.muted(ms) ? "true" : "false",
            (unsigned long)clockKeeper.corrections, clockKeeper.lastDriftS, (int)esp_reset_reason(),
-           (unsigned long)ESP.getFreeHeap());
+           (unsigned long)ESP.getFreeHeap(), wifiSsid.length() ? "true" : "false",
+           policy.setupWindowOpen(ms) ? "true" : "false", (unsigned)okw::nightBrightness(S));
   server.send(200, "application/json", j);
 }
 
@@ -728,7 +732,7 @@ void setup() {
        realTimeValid() ? "valid" : "NOT SET", lt.tm_hour, lt.tm_min, lt.tm_sec, tzString.c_str(), b,
        wifiSsid.length() ? "yes" : "no");
   LOGF("[boot] schedule: wake %02d:%02d weekdays, %02d:%02d weekends, bed %02d:%02d, night level %d",
-       S.wakeWd / 60, S.wakeWd % 60, S.wakeWe / 60, S.wakeWe % 60, S.bed / 60, S.bed % 60, S.nightLvl);
+       S.wakeWd / 60, S.wakeWd % 60, S.wakeWe / 60, S.wakeWe % 60, S.bed / 60, S.bed % 60, (int)okw::nightBrightness(S));
 }
 
 // ---- Light sleep on battery ---------------------------------------------------------------------
@@ -761,8 +765,7 @@ void batteryLogBoot() {
   char line[96];
   snprintf(line, sizeof line, "# boot, reset reason %d", (int)esp_reset_reason());
   batteryLogLine(line);
-  if (!LittleFS.exists(BATTERY_LOG) || LittleFS.open(BATTERY_LOG).size() < 40)
-    batteryLogLine("time,uptime_s,battery_mv,battery_pct,usb,charging,wifi,scene,brightness,asleep_pct,"
+  batteryLogLine("time,uptime_s,battery_mv,battery_pct,usb,charging,wifi,wifi_saved,time_ok,scene,brightness,asleep_pct,"
                    "timer_wakes,touch_wakes,awake_work_s,awake_usb_s,awake_wifi_s,awake_press_s,awake_moving_s,"
                    "awake_fade_s,awake_clock_s,awake_preview_s");
 }
@@ -780,8 +783,9 @@ void batteryLogTick(uint32_t ms) {
   uint32_t total = ledger.totalMs();
   double asleep = total ? 100.0 * ledger.asleepMs / total : 0;
   char line[320];
-  int n = snprintf(line, sizeof line, "%s,%lu,%u,%d,%d,%d,%d,%s,%u,%.1f,%lu,%lu", t, (unsigned long)(ms / 1000),
-                   power.mv, power.pct, power.usb, power.charging, radioOn, okw::sceneName(presenter.shown().scene),
+  int n = snprintf(line, sizeof line, "%s,%lu,%u,%d,%d,%d,%d,%d,%d,%s,%u,%.1f,%lu,%lu", t, (unsigned long)(ms / 1000),
+                   power.mv, power.pct, power.usb, power.charging, radioOn, wifiSsid.length() > 0, realTimeValid(),
+                   okw::sceneName(presenter.shown().scene),
                    presenter.brightness(), asleep, (unsigned long)ledger.timerWakes, (unsigned long)ledger.touchWakes);
   for (int i = 0; i < (int)okw::Blocker::kCount && n < (int)sizeof line - 12; i++)
     n += snprintf(line + n, sizeof line - n, ",%.1f", ledger.awakeMs[i] / 1000.0);
@@ -857,7 +861,8 @@ void maybeSleep(uint32_t ms) {
     int fingers = touchOk ? (int)touchChip->IIC_Read_Device_Value(
                                 Arduino_IIC_Touch::Value_Information::TOUCH_FINGER_NUMBER)
                           : 0;
-    wakeGuard.onWake(now, fingers > 0);
+    // A reading stuck on "finger down" isn't a real touch; count it so the guard can mute the pin.
+    wakeGuard.onWake(now, fingers > 0 && !touchTracker.stuck());
     if (wakeGuard.muted(now)) LOGLN("[sleep] touch pin keeps waking the board with no touch; ignoring it for 10 min");
   }
 }
@@ -880,12 +885,17 @@ void loop() {
   }
   keepClock(ms);
   app.setTimeValid(demoOn || realTimeValid());
+  app.setHasSsid(wifiSsid.length() > 0);
 
   pollTouch(ms);
   pollMotion(ms);
   time_t now = appNow();
   app.update(ms, now);
   if (app.takeSettingsChanged()) saveSettings();
+  if (app.takeWifiOpen()) {
+    policy.openWifiWindow(ms);
+    LOGLN("[wifi] setup screen tapped: Wi-Fi and hotspot on for 5 minutes");
+  }
   if (app.takeWifiToggle()) {
     policy.toggleWifiWindow(ms);
     LOGF("[wifi] 5-minute window %s from the screen\n", policy.wifiWindowOpen(ms) ? "opened" : "closed");

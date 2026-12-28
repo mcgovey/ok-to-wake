@@ -146,6 +146,9 @@ void render(const Frame &f, Canvas &cv) {
       batterySummary(p, buf, sizeof buf);
       textCentered(cv, buf, cx, 18 + f.dy / 2, 2, f.lowBattery ? rgb565(255, 60, 0) : c2);
     }
+    if (f.noWifiSaved)   // after a flash that wiped settings this is the only hint
+      textCentered(cv, f.apOn ? "no Wi-Fi: join OkToWake-Setup" : "no Wi-Fi saved", cx, 48 + f.dy / 2, 2,
+                   rgb565(255, 140, 0));
     drawClock(cv, cx, cy - 60, f.clockMin < 0 ? 0 : f.clockMin, c);
     formatHHMM(f.greenMin, true, t, sizeof t);
     snprintf(buf, sizeof buf, "%s %s", f.napLine ? "nap ends" : "green at", t);
@@ -178,8 +181,12 @@ void render(const Frame &f, Canvas &cv) {
         textCentered(cv, buf, cx, cy + 10, 2, c);
         textCentered(cv, "then open", cx, cy + 50, 2, c);
         textCentered(cv, "192.168.4.1", cx, cy + 80, 2, w);
-      } else {
+      } else if (f.radioOn) {
         textCentered(cv, "Getting the time...", cx, cy - 8, 2, c);
+      } else {   // radio off on battery to save power
+        textCentered(cv, "Set me up", cx, cy - 50, 3, c);
+        textCentered(cv, "Tap for Wi-Fi setup", cx, cy + 10, 2, w);
+        textCentered(cv, "or plug in", cx, cy + 40, 2, c);
       }
       break;
     }

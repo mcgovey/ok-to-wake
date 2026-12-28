@@ -103,12 +103,23 @@ A full-board simulator isn't practical for this board. Wokwi (the usual ESP32 si
 
 Plug the board in with a USB-C **data** cable.
 
-**Ready-made image (no build):**
+**Update a board that's already set up (keeps your Wi-Fi, wake times, night brightness and battery log):**
 ```bash
 python3 -m pip install --user esptool
+python3 -m esptool --chip esp32s3 write-flash 0xe000 firmware/boot_app0.bin 0x10000 firmware/ok-to-wake-update.bin
+```
+This writes only the app (0x10000) and the boot selector (0xe000). Saved settings live at 0x9000 to 0xe000 and
+the battery log at 0xc90000, and neither is touched. `python3 tools/check_flash_images.py` proves that from the files.
+
+**Blank or brand-new board only (erases saved settings):**
+```bash
 python3 -m esptool --chip esp32s3 write-flash 0x0 firmware/ok-to-wake-factory.bin
 ```
-If it can't connect, hold **BOOT**, tap **RESET**, release BOOT, and run it again; tap RESET when it finishes.
+The factory image includes an empty settings area, so writing it at 0x0 wipes the saved Wi-Fi, wake times and
+night brightness. The clock chip keeps the time, so the light looks normal afterwards; only the clock screen's
+"no Wi-Fi saved" line shows it. Use it once, then do First-time setup.
+
+If esptool can't connect, hold **BOOT**, tap **RESET**, release BOOT, and run it again; tap RESET when it finishes.
 
 **Build it yourself (PlatformIO):**
 ```bash
@@ -127,6 +138,8 @@ pio device monitor         # watch the log
 3. The board joins your Wi-Fi, gets internet time, and turns the setup network off 2 minutes later. After that, settings are at **http://oktowake.local**.
 
 Wi-Fi details are saved on the board, never in the source. If Wi-Fi is gone for 3 minutes, the setup network comes back so you can fix it; the light keeps working from its own clock.
+
+On battery with no Wi-Fi saved (or no time), the setup network runs for 10 minutes after power-up or unplugging and then turns off, because the radio left on all night drains the battery in a few hours. To bring it back: plug in, tap the **Set me up** screen, or use the **Wi-Fi 5m** button on the long-press screen.
 
 ## Changing behaviour
 

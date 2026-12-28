@@ -7,7 +7,7 @@ namespace okw {
 bool Frame::operator==(const Frame &o) const {
   return screen == o.screen && scene == o.scene && ringPermille == o.ringPermille && dx == o.dx &&
          dy == o.dy && brightness == o.brightness && clockMin == o.clockMin && greenMin == o.greenMin &&
-         napLine == o.napLine && napButtons == o.napButtons && apOn == o.apOn && editWd == o.editWd &&
+         napLine == o.napLine && napButtons == o.napButtons && apOn == o.apOn && radioOn == o.radioOn && noWifiSaved == o.noWifiSaved && editWd == o.editWd &&
          editWe == o.editWe && editWifiOn == o.editWifiOn && batteryPct == o.batteryPct &&
          batteryFlags == o.batteryFlags && lowBattery == o.lowBattery && testLevel == o.testLevel;
 }
@@ -77,6 +77,10 @@ void App::tap(int x, int y, uint32_t ms, time_t now) {
       }
       return;
     }
+    return;
+  }
+  if (!timeValid_) {   // "Set me up" screen: a tap turns the radio and hotspot on for a while
+    if (!wifiOn_) wifiOpen_ = true;
     return;
   }
   if (screen_ == Screen::Clock) {
@@ -182,6 +186,7 @@ SceneInfo App::sceneInfo(time_t now) const {
 Frame App::frame(uint32_t ms, time_t now) const {
   Frame f;
   f.apOn = apOn_;
+  f.radioOn = !timeValid_ && wifiOn_;
   uint32_t k = ms / DRIFT_STEP_MS;
   f.dx = (int16_t)lroundf(DRIFT_PX * sinf(k * 0.37f));
   f.dy = (int16_t)lroundf(DRIFT_PX * sinf(k * 0.23f + 1.0f));
@@ -235,6 +240,7 @@ Frame App::frame(uint32_t ms, time_t now) const {
       f.greenMin = (int16_t)(g.tm_hour * 60 + g.tm_min);
       f.napLine = nap_.active() && now < nap_.end;
       f.napButtons = si.scene == Scene::Dark;
+      f.noWifiSaved = !hasSsid_;
       if (power_.pmuOk) setBattery();   // battery badge
       if (si.scene == Scene::Night || si.scene == Scene::Almost) f.brightness = (uint8_t)(nightBrightness(s_) + 1);
       else if (si.scene == Scene::Wake) f.brightness = wakeBrightness(s_);

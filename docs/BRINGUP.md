@@ -47,7 +47,7 @@ On your Mac, in the repo folder, with the board plugged in by a data cable:
 ```bash
 git fetch && git checkout board-bringup
 python3 -m pip install --user esptool pyserial
-python3 -m esptool --chip esp32s3 write-flash 0x0 firmware/ok-to-wake-diag-factory.bin
+python3 -m esptool --chip esp32s3 write-flash 0xe000 firmware/boot_app0.bin 0x10000 firmware/ok-to-wake-diag-update.bin
 python3 tools/capture_log.py
 ```
 
@@ -61,7 +61,10 @@ With `capture_log.py` running:
 5. Pick the board up, look at it, put it down. Wait 15 seconds.
 6. Ctrl-C, and send the `okw-log-....txt` file. Also say what you saw at each step.
 
-For a battery test later: flash `firmware/ok-to-wake-diag-nosleep-factory.bin`
+(Dec 28: this used to flash the factory image at 0x0, which erased the saved Wi-Fi
+and settings each time. The update image above leaves them alone; see README.)
+
+For a battery test later: flash `firmware/ok-to-wake-diag-nosleep-update.bin`
 the same way to see whether light sleep is the problem, then unplug. The log
 then lives on the board: plug back in within a few minutes and open
 http://oktowake.local/log while Wi-Fi is on, or capture over USB as above.
